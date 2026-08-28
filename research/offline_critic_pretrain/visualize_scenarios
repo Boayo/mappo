@@ -1,0 +1,22 @@
+import carla
+import time
+
+# 连接到正在运行的 Town03 Carla 服务器
+client = carla.Client('localhost', 2000)
+world = client.get_world()
+debug = world.debug
+
+# 测试你要验证的坐标点 (比如 left_turn_intersection 的起点和终点)
+start_loc = carla.Location(x=170.5, y=78.0, z=0.5)
+end_loc = carla.Location(x=131.2, y=56.0, z=0.5)
+
+# 画一个绿色的起点 (O) 和一个红色的终点 (X)，持续显示 60 秒
+debug.draw_point(start_loc, size=0.5, color=carla.Color(0, 255, 0), life_time=60.0)
+debug.draw_point(end_loc, size=0.5, color=carla.Color(255, 0, 0), life_time=60.0)
+
+# 将观战相机移过去看
+spectator = world.get_spectator()
+spectator.set_transform(carla.Transform(start_loc + carla.Location(z=20), carla.Rotation(pitch=-90)))
+
+print("坐标点已在 CARLA 中绘制，请在窗口中查看。")
+time.sleep(60)

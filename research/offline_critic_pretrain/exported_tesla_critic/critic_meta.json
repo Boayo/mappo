@@ -1,0 +1,27 @@
+{
+  "frame": "ego_local",
+  "input_order": [
+    "nx",
+    "ny",
+    "nyaw",
+    "nspeed"
+  ],
+  "normalization": {
+    "dx": 50.0,
+    "dy": 50.0,
+    "yaw": 3.141592653589793,
+    "speed": 30.0
+  },
+  "vehicle_type": "tesla",
+  "checkpoint_path": "/home/ubuntu22/AMACollision/tesla_critic_tf_local/checkpoint_250/checkpoint-250",
+  "training_scenarios": null,
+  "activation": "tanh",
+  "num_layers": 3,
+  "observation_filter": "NoFilter",
+  "consistency_check": {
+    "num_samples": 32,
+    "atol": 0.0001,
+    "max_abs_error": 1.52587890625e-05,
+    "mean_abs_error": 5.401670932769775e-06
+  }
+}

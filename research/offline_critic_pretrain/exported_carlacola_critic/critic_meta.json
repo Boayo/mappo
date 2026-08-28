@@ -1,0 +1,27 @@
+{
+  "frame": "ego_local",
+  "input_order": [
+    "nx",
+    "ny",
+    "nyaw",
+    "nspeed"
+  ],
+  "normalization": {
+    "dx": 50.0,
+    "dy": 50.0,
+    "yaw": 3.141592653589793,
+    "speed": 30.0
+  },
+  "vehicle_type": "carlacola",
+  "checkpoint_path": "/home/ubuntu22/AMACollision/carlacola_critic_tf_local_20260320_130126/checkpoint_375/checkpoint-375",
+  "training_scenarios": null,
+  "activation": "tanh",
+  "num_layers": 3,
+  "observation_filter": "NoFilter",
+  "consistency_check": {
+    "num_samples": 32,
+    "atol": 0.0001,
+    "max_abs_error": 1.52587890625e-05,
+    "mean_abs_error": 6.407499313354492e-06
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "asset_version": "shared_ppo_assets_v1",
+  "carla_version": "0.9.13",
+  "four_wheel_only": true,
+  "vehicles": [
+    {"label": "microlino", "blueprint": "vehicle.micro.microlino", "reference_type": "tesla"},
+    {"label": "audi_a2", "blueprint": "vehicle.audi.a2", "reference_type": "tesla"},
+    {"label": "audi_tt", "blueprint": "vehicle.audi.tt", "reference_type": "tesla"},
+    {"label": "citroen_c3", "blueprint": "vehicle.citroen.c3", "reference_type": "tesla"},
+    {"label": "toyota_prius", "blueprint": "vehicle.toyota.prius", "reference_type": "tesla"},
+    {"label": "tesla_model3", "blueprint": "vehicle.tesla.model3", "reference_type": "tesla"},
+    {"label": "ford_mustang", "blueprint": "vehicle.ford.mustang", "reference_type": "tesla"},
+    {"label": "bmw_grandtourer", "blueprint": "vehicle.bmw.grandtourer", "reference_type": "tesla"},
+    {"label": "jeep_wrangler", "blueprint": "vehicle.jeep.wrangler_rubicon", "reference_type": "tesla"},
+    {"label": "nissan_patrol", "blueprint": "vehicle.nissan.patrol", "reference_type": "tesla"},
+    {"label": "mercedes_sprinter", "blueprint": "vehicle.mercedes.sprinter", "reference_type": "carlacola"},
+    {"label": "volkswagen_t2", "blueprint": "vehicle.volkswagen.t2", "reference_type": "carlacola"},
+    {"label": "carlacola", "blueprint": "vehicle.carlamotors.carlacola", "reference_type": "carlacola"},
+    {"label": "firetruck", "blueprint": "vehicle.carlamotors.firetruck", "reference_type": "firetruck"}
+  ]
+}

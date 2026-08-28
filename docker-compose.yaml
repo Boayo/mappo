@@ -1,0 +1,59 @@
+services:
+  carla:
+    image: ${CARLA_IMAGE:-amacollision-carla:0.9.13}
+    build:
+      context: .
+      dockerfile: Dockerfile.carla
+    container_name: carla-0913
+
+    # CARLA works best with host networking and shared IPC.
+    network_mode: host
+    ipc: host
+
+    # Run as non-root to avoid UE4 root restrictions.
+    user: "${UID:-1000}:${GID:-1000}"
+    working_dir: /workspace/AMACollision
+
+    stdin_open: true
+    tty: true
+
+    environment:
+      DISPLAY: ${DISPLAY:-:0}
+      XAUTHORITY: /tmp/.docker.xauth
+      XDG_RUNTIME_DIR: /run/user/${UID:-1000}
+
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: all
+      QT_X11_NO_MITSHM: "1"
+      SDL_VIDEODRIVER: x11
+
+      # Used by AMACollision scripts (multi_env.py)
+      CARLA_SERVER: ${CARLA_SERVER:-/workspace/CARLA/CarlaUE4.sh}
+
+      # Optional quality of life when entering container shell.
+      PYTHONPATH: /workspace/AMACollision/src
+
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - /tmp/.docker.xauth:/tmp/.docker.xauth:ro
+      - ${AMACOLLISION_HOST_DIR:-/home/ubuntu22/AMACollision}:/workspace/AMACollision
+      - ${CARLA_HOST_DIR:-/home/ubuntu22/CARLA_0.9.13}:/workspace/CARLA
+
+    # Some base images/scripts expect /run/user to be writable for non-root users.
+    tmpfs:
+      - /run/user:rw,mode=1777
+
+    gpus: all
+
+    # command: >
+    #   bash -c "
+    #   mkdir -p \"$$XDG_RUNTIME_DIR\" &&
+    #   chmod 700 \"$$XDG_RUNTIME_DIR\" &&
+    #   test -x \"$$CARLA_SERVER\" &&
+    #   \"$$CARLA_SERVER\" -quality-level=Low
+    #   "
+    
+    # 强制覆盖底层的所有启动脚本，只在后台挂机
+    entrypoint: ["/bin/bash", "-c", "sleep infinity"]
+
+    restart: unless-stopped

@@ -1,0 +1,81 @@
+{
+  "selected_indices": [
+    0
+  ],
+  "all_blocked": false,
+  "aeb_triggered": false,
+  "aeb_action": null,
+  "penalty_applied": 0.0,
+  "done": false,
+  "numeric_fallback_used": false,
+  "candidates": [
+    {
+      "vehicle_type": "tesla",
+      "T_requested": 6,
+      "T_evaluated": 6,
+      "dt": 0.05,
+      "min_value": 5.522193908691406,
+      "route_score": 66.25276184082031,
+      "mean_value": 11.042126655578613,
+      "blocked": false,
+      "block_step": null,
+      "dynamics": {
+        "wheelbase": 2.88,
+        "delta_max": 0.61,
+        "delta_dot_max": 0.8,
+        "a_max": 3.5,
+        "brake_max": 8.0,
+        "speed_max": 30.0,
+        "target_gain": 0.9,
+        "speed_gain": 0.9,
+        "lookahead_base": 4.0,
+        "lookahead_gain": 0.35
+      },
+      "selected_weight": 1.0,
+      "local_values": [
+        5.522193908691406,
+        11.644781112670898,
+        11.91296100616455,
+        12.1640043258667,
+        12.397102355957031,
+        12.611719131469727
+      ],
+      "candidate_index": 0,
+      "label": "tesla_smooth_demo"
+    },
+    {
+      "vehicle_type": "tesla",
+      "T_requested": 6,
+      "T_evaluated": 6,
+      "dt": 0.05,
+      "min_value": -61.927242279052734,
+      "route_score": -357.57112884521484,
+      "mean_value": -59.595184326171875,
+      "blocked": false,
+      "block_step": null,
+      "dynamics": {
+        "wheelbase": 2.88,
+        "delta_max": 0.61,
+        "delta_dot_max": 0.8,
+        "a_max": 3.5,
+        "brake_max": 8.0,
+        "speed_max": 30.0,
+        "target_gain": 0.9,
+        "speed_gain": 0.9,
+        "lookahead_base": 4.0,
+        "lookahead_gain": 0.35
+      },
+      "selected_weight": 8.622296960057526e-185,
+      "local_values": [
+        -61.927242279052734,
+        -61.43383026123047,
+        -60.59280776977539,
+        -59.389610290527344,
+        -57.826416015625,
+        -56.401222229003906
+      ],
+      "candidate_index": 1,
+      "label": "tesla_turn_demo"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.vscode/
+.codex
+codex-config-http.staged.toml
+.tmp/
+tmp/
+logs/
+checkpoints/
+artifacts/legacy/
