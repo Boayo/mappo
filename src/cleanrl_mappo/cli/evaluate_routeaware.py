@@ -83,6 +83,7 @@ else:
     )
     from ..utils.io_utils import resolve_latest_nonempty_checkpoint, select_device
 EGO_LOW_SPEED_THRESHOLD = 5.0
+EVALUATION_MAX_EPISODE_STEPS = 200
 AEB_CONTROL = (-1.0, 0.0)
 AKD_LONG_DECEL_THRESHOLD = 3.0
 AKD_YAW_RATE_THRESHOLD = 0.35
@@ -564,6 +565,7 @@ def _evaluation_state_signature(
     vehicle_dynamics_manifest_sha256: Optional[str] = None,
     critic_dynamics_manifest_sha256: Optional[str] = None,
     target_speed_launch_compensation_enabled: Optional[bool] = None,
+    evaluation_max_episode_steps: int = EVALUATION_MAX_EPISODE_STEPS,
 ) -> Dict[str, Any]:
     return {
         'checkpoint': str(Path(checkpoint_path).expanduser()),
@@ -587,6 +589,7 @@ def _evaluation_state_signature(
             if target_speed_launch_compensation_enabled is None
             else bool(target_speed_launch_compensation_enabled)
         ),
+        'evaluation_max_episode_steps': int(evaluation_max_episode_steps),
     }
 
 
@@ -618,6 +621,43 @@ def _set_environment_episode_counter(env: Any, completed_episodes: int) -> bool:
         seen.add(id(candidate))
         if hasattr(candidate, '_episode'):
             candidate._episode = int(completed_episodes)
+            updated = True
+    return updated
+
+
+def _set_evaluation_episode_limit(env: Any, max_steps: int = EVALUATION_MAX_EPISODE_STEPS) -> bool:
+    """Override only the evaluation horizon; training/config checkpoints stay unchanged."""
+    limit = int(max_steps)
+    if limit < 1:
+        raise ValueError('evaluation episode step limit must be positive')
+    candidates = [env]
+    raw_env = getattr(env, 'env', None)
+    if raw_env is not None:
+        candidates.append(raw_env)
+    backend = getattr(env, '_backend', None)
+    backend_raw_env = getattr(backend, 'raw_env', None)
+    if backend_raw_env is not None:
+        candidates.append(backend_raw_env)
+    updated = False
+    seen = set()
+    for candidate in candidates:
+        if candidate is None or id(candidate) in seen:
+            continue
+        seen.add(id(candidate))
+        if hasattr(candidate, '_max_env_steps'):
+            candidate._max_env_steps = limit
+            updated = True
+        scenario_map = getattr(candidate, '_scenario_map', None)
+        if isinstance(scenario_map, dict) and 'max_steps' in scenario_map:
+            scenario_map['max_steps'] = limit
+            updated = True
+        candidate_config = getattr(candidate, 'config', None)
+        if candidate_config is not None and hasattr(candidate_config, 'max_episode_steps'):
+            candidate_config.max_episode_steps = limit
+            updated = True
+        env_config = getattr(candidate, '_env_config', None)
+        if isinstance(env_config, dict):
+            env_config['max_episode_steps'] = limit
             updated = True
     return updated
 
@@ -1154,6 +1194,7 @@ def evaluate(
             'checkpoint': resolved_checkpoint,
             'output_dir': str(output_root),
             'episodes': int(episodes),
+            'evaluation_max_episode_steps': EVALUATION_MAX_EPISODE_STEPS,
             'mode': 'greedy' if greedy else 'stochastic',
             'device': str(device),
             'eval_start_jitter': dict(jitter_config),
@@ -1334,6 +1375,7 @@ def evaluate(
         vehicle_dynamics_manifest_sha256,
         critic_dynamics_manifest_sha256,
         bootstrap_config.target_speed_launch_compensation_enabled,
+        EVALUATION_MAX_EPISODE_STEPS,
     )
     recovery_state: Optional[Dict[str, Any]] = None
     if resume_evaluation and evaluation_state_path.is_file():
@@ -1369,6 +1411,7 @@ def evaluate(
             'output_dir': str(output_root),
             'episodes': int(episodes),
             'episodes_completed': completed_episodes,
+            'evaluation_max_episode_steps': EVALUATION_MAX_EPISODE_STEPS,
             'mode': 'greedy' if greedy else 'stochastic',
             'device': str(device),
             'eval_start_jitter': dict(jitter_config),
@@ -1404,6 +1447,7 @@ def evaluate(
         if _uses_backend_route_follower(bootstrap_config):
             env.apply_route_control_mode_override()
         initial_obs_dict, initial_meta = env.reset()
+        _set_evaluation_episode_limit(env)
         actual_vehicle_blueprints = _active_vehicle_blueprints(
             env,
             bootstrap_config.controlled_agents,
@@ -1431,6 +1475,7 @@ def evaluate(
                 'output_dir': str(output_root),
                 'episodes': int(episodes),
                 'episodes_completed': completed_episodes,
+                'evaluation_max_episode_steps': EVALUATION_MAX_EPISODE_STEPS,
                 'mode': 'greedy' if greedy else 'stochastic',
                 'device': str(device),
                 'eval_start_jitter': dict(jitter_config),
@@ -1533,6 +1578,7 @@ def evaluate(
             env._family_vocab = env._build_family_vocab()
         if hasattr(env, '_max_env_steps'):
             env._max_env_steps = config.max_episode_steps
+        _set_evaluation_episode_limit(env)
         if _uses_backend_route_follower(config):
             env.apply_route_control_mode_override()
 
@@ -1688,6 +1734,7 @@ def evaluate(
                 obs_dict, meta = initial_obs_dict, initial_meta
             else:
                 obs_dict, meta = env.reset()
+                _set_evaluation_episode_limit(env)
             generator.reset_anchor_state()
             episode_t_max = int(getattr(env, '_max_env_steps', config.max_episode_steps))
             total_rewards: Dict[str, float] = {agent_id: 0.0 for agent_id in config.controlled_agents}
@@ -2608,6 +2655,7 @@ def evaluate(
                     'output_dir': str(output_root),
                     'episodes': int(episodes),
                     'episodes_completed': len(episode_rows),
+                    'evaluation_max_episode_steps': EVALUATION_MAX_EPISODE_STEPS,
                     'mode': 'greedy' if greedy else 'stochastic',
                     'device': str(device),
                     'eval_start_jitter': dict(jitter_config),
@@ -3034,6 +3082,7 @@ def evaluate(
                 'checkpoint': resolved_checkpoint,
                 'output_dir': str(output_root),
                 'episodes': int(episodes),
+                'evaluation_max_episode_steps': EVALUATION_MAX_EPISODE_STEPS,
                 'mode': 'greedy' if greedy else 'stochastic',
                 'device': str(device),
                 'eval_start_jitter': dict(jitter_config),

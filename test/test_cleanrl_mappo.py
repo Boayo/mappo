@@ -8490,6 +8490,27 @@ def test_target_speed_launch_compensation_changes_evaluation_signature():
     assert off != on
 
 
+def test_evaluation_episode_limit_is_independent_of_training_horizon():
+    eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
+    config = SimpleNamespace(max_episode_steps=100)
+    raw_env = SimpleNamespace(
+        _max_env_steps=100,
+        _scenario_map={"max_steps": 100},
+        config=config,
+    )
+    env = SimpleNamespace(
+        _max_env_steps=100,
+        config=config,
+        env=raw_env,
+        _backend=SimpleNamespace(raw_env=raw_env),
+    )
+    assert eval_routeaware_cli._set_evaluation_episode_limit(env, 200)
+    assert env._max_env_steps == 200
+    assert raw_env._max_env_steps == 200
+    assert raw_env._scenario_map["max_steps"] == 200
+    assert config.max_episode_steps == 200
+
+
 def test_evaluate_routeaware_wrapper_defaults_to_randomized_geometry_report(monkeypatch):
     evaluate_wrapper = importlib.import_module("scripts.evaluate_mappo_routeaware")
     fake_checkpoint = ROOT / "logs" / "cleanrl_mappo" / "roundabout2npc_routeaware_demo" / "checkpoints" / "latest.pt"
