@@ -31,7 +31,11 @@ from cleanrl_mappo.core.dynamics_router import DynamicsBatchResult, masked_mean_
 from cleanrl_mappo.core.dynamics_router_routeaware import RouteAwareDynamicsRouter
 from cleanrl_mappo.integrations.macad.adapter import TJunctionAdapter
 from cleanrl_mappo.core.exported_critic_torch import ExportedTorchCritic, resolve_asset_path
-from cleanrl_mappo.core.vehicle_dynamics import normalize_vehicle_dynamics_source, resolve_vehicle_dynamics_catalog
+from cleanrl_mappo.core.vehicle_dynamics import (
+    normalize_vehicle_dynamics_source,
+    resolve_vehicle_dynamics_catalog,
+    resolve_vehicle_role_override,
+)
 from cleanrl_mappo.integrations.macad.backend import LegacyMACADBackend
 from cleanrl_mappo.integrations.registry import register_env_backend, unregister_env_backend
 from cleanrl_mappo.core.networks import MAPPOPolicyValueNet
@@ -6922,6 +6926,73 @@ def test_target_speed_dynamics_normalization_handles_braking_zero_and_saturation
     assert forward[0].tolist() == pytest.approx([0.625, -1.0, 0.0])
 
 
+def test_vehicle_role_override_precedence_type_then_family_then_default():
+    resolver = resolve_vehicle_role_override
+    assert resolver({'carlacola': 5.0}, SimpleNamespace(vehicle_type='carlacola', vehicle_family='carlacola'), 15.0) == pytest.approx(5.0)
+    assert resolver({'carlacola': 5.0}, SimpleNamespace(vehicle_type='volkswagen_t2', vehicle_family='carlacola'), 15.0) == pytest.approx(5.0)
+    assert resolver({'tesla': 6.0}, SimpleNamespace(vehicle_type='citroen_c3', vehicle_family='tesla'), 15.0) == pytest.approx(6.0)
+    assert resolver({'volkswagen_t2': 4.5, 'carlacola': 5.0}, SimpleNamespace(vehicle_type='volkswagen_t2', vehicle_family='carlacola'), 15.0) == pytest.approx(4.5)
+
+
+def test_target_speed_acceleration_cap_can_be_uncapped_without_changing_braking():
+    route_control = importlib.import_module("cleanrl_mappo.core.route_control")
+    speed_error = torch.tensor([[100.0, -10.0]], dtype=torch.float32)
+    speed_gain = torch.tensor([[1.0, 1.0]], dtype=torch.float32)
+    a_max = torch.tensor([[5.0881275, 5.6598694]], dtype=torch.float32)
+    brake_max = torch.tensor([[6.0, 6.0]], dtype=torch.float32)
+    capped = route_control.target_speed_acceleration_command(
+        speed_error, speed_gain, a_max, brake_max, positive_accel_cap_mps2=2.5
+    )
+    uncapped = route_control.target_speed_acceleration_command(
+        speed_error, speed_gain, a_max, brake_max, positive_accel_cap_mps2=None
+    )
+    assert capped[0, 0].item() == pytest.approx(2.5)
+    assert uncapped[0, 0].item() == pytest.approx(5.0881275)
+    assert capped[0, 1].item() == pytest.approx(uncapped[0, 1].item())
+
+
+def test_unseen_role_target_speed_bounds_inherit_training_family():
+    eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
+    specs = [
+        SimpleNamespace(vehicle_type="volkswagen_t2", vehicle_family="carlacola", speed_max=15.0),
+        SimpleNamespace(vehicle_type="citroen_c3", vehicle_family="tesla", speed_max=15.0),
+    ]
+    config = SimpleNamespace(
+        target_speed_min_mps=0.0,
+        target_speed_max_overrides=lambda: {"carlacola": 5.0, "tesla": 6.0},
+        agent_specs=lambda: specs,
+    )
+    _, target_max = eval_routeaware_cli._target_speed_bounds(
+        config, torch.device("cpu"), torch.float32
+    )
+    assert target_max[0].tolist() == pytest.approx([5.0, 6.0])
+
+
+def test_candidate_and_execution_role_target_speed_bounds_match():
+    eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
+    generator_module = importlib.import_module("cleanrl_mappo.core.candidate_generator_routeaware")
+    specs = [
+        SimpleNamespace(vehicle_type="volkswagen_t2", vehicle_family="carlacola", speed_max=15.0),
+        SimpleNamespace(vehicle_type="citroen_c3", vehicle_family="tesla", speed_max=15.0),
+    ]
+    config = SimpleNamespace(
+        target_speed_min_mps=0.0,
+        target_speed_max_overrides=lambda: {"carlacola": 5.0, "tesla": 6.0},
+        agent_specs=lambda: specs,
+    )
+    _, execution_max = eval_routeaware_cli._target_speed_bounds(
+        config, torch.device("cpu"), torch.float32
+    )
+    generator = object.__new__(generator_module.RouteAwareCandidateGenerator)
+    generator.target_speed_min_mps = 0.0
+    generator.target_speed_mins = torch.zeros(2)
+    generator.target_speed_maxes = execution_max.squeeze(0)
+    candidate_max = generator._bounded_target_speeds_from_actions(
+        torch.ones((1, 2, 1), dtype=torch.float32)
+    )
+    assert candidate_max[0, :, 0].tolist() == pytest.approx(execution_max[0].tolist())
+
+
 def test_target_speed_launch_compensation_is_low_speed_floor_only():
     route_control = importlib.import_module("cleanrl_mappo.core.route_control")
     base = MAPPOConfig(
@@ -8488,6 +8559,24 @@ def test_target_speed_launch_compensation_changes_evaluation_signature():
         **common, target_speed_launch_compensation_enabled=True
     )
     assert off != on
+
+
+def test_target_speed_cap_changes_evaluation_signature():
+    eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
+    common = dict(
+        checkpoint_path="checkpoint.pt",
+        controlled_agents=["car2", "car3"],
+        greedy=False,
+        terminate_on_collision_to_ego=False,
+        jitter_config={"enabled": False},
+    )
+    capped = eval_routeaware_cli._evaluation_state_signature(
+        **common, target_speed_max_accel_mps2=2.5
+    )
+    uncapped = eval_routeaware_cli._evaluation_state_signature(
+        **common, target_speed_max_accel_mps2=None
+    )
+    assert capped != uncapped
 
 
 def test_evaluation_episode_limit_is_independent_of_training_horizon():

@@ -321,6 +321,7 @@ class MAPPOConfig:
     tesla_base_target_speed: float | None = None
     low_speed_threshold: float = 1.0
     target_speed_launch_compensation_enabled: bool = False
+    target_speed_max_accel_mps2: float | None = 2.5
     min_lookahead_distance: float = 3.0
     max_lookahead_distance: float = 6.0
     mix_speed_start: float = 0.8
@@ -469,6 +470,12 @@ class MAPPOConfig:
         self.target_speed_launch_compensation_enabled = bool(
             self.target_speed_launch_compensation_enabled
         )
+        if self.target_speed_max_accel_mps2 is not None:
+            self.target_speed_max_accel_mps2 = float(self.target_speed_max_accel_mps2)
+            if not math.isfinite(self.target_speed_max_accel_mps2) or self.target_speed_max_accel_mps2 <= 0.0:
+                raise ValueError(
+                    'target_speed_max_accel_mps2 must be finite and positive when provided'
+                )
         if float(self.min_lookahead_distance) < 0.0:
             raise ValueError(
                 f'min_lookahead_distance must be non-negative, got {self.min_lookahead_distance}'

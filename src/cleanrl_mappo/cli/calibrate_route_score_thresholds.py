@@ -252,6 +252,7 @@ def calibrate(
             speed_residual_span=config.rl_speed_residual_span,
             target_speed_min_mps=config.target_speed_min_mps,
             target_speed_max_overrides=config.target_speed_max_overrides(),
+            target_speed_max_accel_mps2=config.target_speed_max_accel_mps2,
         )
         generator.reset_anchor_state()
         router = RouteAwareDynamicsRouter(config=config, device=device)

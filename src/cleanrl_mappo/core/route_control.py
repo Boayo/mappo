@@ -5,6 +5,8 @@ from typing import Any, Dict, Optional, Tuple
 
 import torch
 
+from .vehicle_dynamics import resolve_vehicle_role_override
+
 
 TARGET_SPEED_MAX_ACCEL_MPS2 = 2.5
 
@@ -14,13 +16,17 @@ def target_speed_acceleration_command(
     speed_gain: torch.Tensor,
     a_max: torch.Tensor,
     brake_max: torch.Tensor,
+    positive_accel_cap_mps2: Optional[float] = TARGET_SPEED_MAX_ACCEL_MPS2,
 ) -> torch.Tensor:
     """Map target-speed error to the acceleration used by prediction and execution."""
     raw_accel = speed_gain * speed_error
-    positive_limit = torch.minimum(
-        a_max,
-        torch.full_like(a_max, TARGET_SPEED_MAX_ACCEL_MPS2),
-    )
+    if positive_accel_cap_mps2 is None:
+        positive_limit = a_max
+    else:
+        positive_limit = torch.minimum(
+            a_max,
+            torch.full_like(a_max, float(positive_accel_cap_mps2)),
+        )
     positive_accel = torch.minimum(torch.clamp(raw_accel, min=0.0), positive_limit)
     negative_accel = torch.maximum(torch.clamp(raw_accel, max=0.0), -brake_max)
     return torch.where(speed_error >= 0.0, positive_accel, negative_accel)
@@ -89,6 +95,9 @@ def target_speed_control_diagnostics(
         speed_gain,
         a_max,
         brake_max,
+        positive_accel_cap_mps2=getattr(
+            config, "target_speed_max_accel_mps2", TARGET_SPEED_MAX_ACCEL_MPS2
+        ),
     )
     raw_forward = normalized_forward_from_acceleration(acceleration, a_max, brake_max)
     launch_throttle_min = torch.tensor(
@@ -113,6 +122,15 @@ def target_speed_control_diagnostics(
         "target_speed_mps": target_speed,
         "target_speed_error_mps": target_speed - current_speed,
         "acceleration_command_mps2": acceleration,
+        "speed_gain": speed_gain,
+        "vehicle_a_max_mps2": a_max,
+        "configured_positive_accel_cap_mps2": (
+            torch.full_like(a_max, float(positive_accel_cap_mps2))
+            if positive_accel_cap_mps2 is not None
+            else torch.full_like(a_max, float("nan"))
+        ),
+        "effective_positive_accel_limit_mps2": positive_limit,
+        "target_speed_acceleration_command_mps2": acceleration,
         "raw_forward": raw_forward,
         "launch_throttle_min": launch_throttle_min.expand_as(raw_forward),
         "launch_compensation_active": launch_active.to(dtype=raw_forward.dtype),
@@ -171,7 +189,7 @@ def _target_speed_bounds(
     specs = config.agent_specs()
     mins = [float(config.target_speed_min_mps) for _ in specs]
     maxes = [
-        float(max_overrides.get(spec.vehicle_type, spec.speed_max))
+        resolve_vehicle_role_override(max_overrides, spec, spec.speed_max)
         for spec in specs
     ]
     return (

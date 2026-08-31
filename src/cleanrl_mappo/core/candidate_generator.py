@@ -8,6 +8,7 @@ import torch
 from research.offline_critic_pretrain.phase2_common import DEFAULT_NORMALIZATION
 
 from .planner_refs import PlannerRefBatch, planner_ref_valid_mask
+from .vehicle_dynamics import resolve_vehicle_role_override
 
 
 @dataclass
@@ -113,7 +114,11 @@ class VectorizedCandidateGenerator:
                 float(spec.lookahead_gain),
                 float(spec.target_gain),
             ])
-            per_agent_base_target_speeds.append(float(base_speed_overrides.get(spec.vehicle_type, self.base_target_speed)))
+            per_agent_base_target_speeds.append(
+                resolve_vehicle_role_override(
+                    base_speed_overrides, spec, self.base_target_speed
+                )
+            )
         self.dynamics = torch.tensor(params, dtype=torch.float32, device=device)
         self.base_target_speeds = torch.tensor(per_agent_base_target_speeds, dtype=torch.float32, device=device)
 
@@ -136,7 +141,11 @@ class VectorizedCandidateGenerator:
                 float(spec.launch_throttle_min), float(spec.lookahead_base),
                 float(spec.lookahead_gain), float(spec.target_gain),
             ])
-            base_speeds.append(float(overrides.get(spec.vehicle_type, self.base_target_speed)))
+            base_speeds.append(
+                resolve_vehicle_role_override(
+                    overrides, spec, self.base_target_speed
+                )
+            )
         self.dynamics = torch.tensor(params, dtype=torch.float32, device=self.device)
         self.base_target_speeds = torch.tensor(base_speeds, dtype=torch.float32, device=self.device)
 

@@ -41,7 +41,7 @@ if __package__ in (None, ''):
         select_routeaware_controls,
         target_speed_normalized_forward,
     )
-    from cleanrl_mappo.core.vehicle_dynamics import SUPPORTED_VEHICLE_DYNAMICS_SOURCES
+    from cleanrl_mappo.core.vehicle_dynamics import SUPPORTED_VEHICLE_DYNAMICS_SOURCES, resolve_vehicle_role_override
     from cleanrl_mappo.core.visual_feature_cache import FrozenVisualFeatureCache
     from cleanrl_mappo.integrations.macad.adapter import TJunctionAdapter
     from cleanrl_mappo.utils.checkpointing import append_csv_row, append_metrics_row, infer_run_dir_from_resume_path, prepare_run_dirs, save_checkpoint
@@ -61,7 +61,7 @@ else:
         select_routeaware_controls,
         target_speed_normalized_forward,
     )
-    from ..core.vehicle_dynamics import SUPPORTED_VEHICLE_DYNAMICS_SOURCES
+    from ..core.vehicle_dynamics import SUPPORTED_VEHICLE_DYNAMICS_SOURCES, resolve_vehicle_role_override
     from ..core.visual_feature_cache import FrozenVisualFeatureCache
     from ..integrations.macad.adapter import TJunctionAdapter
     from ..utils.checkpointing import append_csv_row, append_metrics_row, infer_run_dir_from_resume_path, prepare_run_dirs, save_checkpoint
@@ -1112,7 +1112,7 @@ def _apply_aeb_fallback(selected_controls: torch.Tensor, all_blocked: torch.Tens
 def _route_follower_target_speeds(config: MAPPOConfig, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     overrides = config.route_follower_target_speed_overrides()
     speeds = [
-        float(overrides.get(spec.vehicle_type, config.route_follower_target_speed))
+        resolve_vehicle_role_override(overrides, spec, config.route_follower_target_speed)
         for spec in config.agent_specs()
     ]
     return torch.tensor(speeds, dtype=dtype, device=device).view(1, -1)
@@ -1130,7 +1130,7 @@ def _target_speed_bounds(config: MAPPOConfig, device: torch.device, dtype: torch
     max_overrides = config.target_speed_max_overrides()
     mins = [float(config.target_speed_min_mps) for _ in config.agent_specs()]
     maxes = [
-        float(max_overrides.get(spec.vehicle_type, spec.speed_max))
+        resolve_vehicle_role_override(max_overrides, spec, spec.speed_max)
         for spec in config.agent_specs()
     ]
     return (
@@ -1575,6 +1575,7 @@ def train(config: MAPPOConfig) -> None:
         speed_residual_span=config.rl_speed_residual_span,
         target_speed_min_mps=config.target_speed_min_mps,
         target_speed_max_overrides=config.target_speed_max_overrides(),
+        target_speed_max_accel_mps2=config.target_speed_max_accel_mps2,
     )
     generator.reset_anchor_state()
     router = RouteAwareDynamicsRouter(config=config, device=device)

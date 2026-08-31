@@ -26,7 +26,7 @@ if __package__ in (None, ''):
     from cleanrl_mappo.core.dynamics_router_routeaware import RouteAwareDynamicsRouter
     from cleanrl_mappo.core.networks import MAPPOPolicyValueNet
     from cleanrl_mappo.core.planner_refs import planner_ref_dicts_to_tensor
-    from cleanrl_mappo.core.vehicle_dynamics import SUPPORTED_VEHICLE_DYNAMICS_SOURCES
+    from cleanrl_mappo.core.vehicle_dynamics import SUPPORTED_VEHICLE_DYNAMICS_SOURCES, resolve_vehicle_role_override, resolve_vehicle_role_override_with_source
     from cleanrl_mappo.core.visual_feature_cache import FrozenVisualFeatureCache
     from cleanrl_mappo.integrations.macad.adapter import TJunctionAdapter
     from cleanrl_mappo.cli.train_routeaware import (
@@ -57,7 +57,7 @@ else:
     from ..core.dynamics_router_routeaware import RouteAwareDynamicsRouter
     from ..core.networks import MAPPOPolicyValueNet
     from ..core.planner_refs import planner_ref_dicts_to_tensor
-    from ..core.vehicle_dynamics import SUPPORTED_VEHICLE_DYNAMICS_SOURCES
+    from ..core.vehicle_dynamics import SUPPORTED_VEHICLE_DYNAMICS_SOURCES, resolve_vehicle_role_override, resolve_vehicle_role_override_with_source
     from ..core.visual_feature_cache import FrozenVisualFeatureCache
     from ..integrations.macad.adapter import TJunctionAdapter
     from .train_routeaware import (
@@ -229,6 +229,18 @@ def parse_args() -> argparse.Namespace:
         dest='target_speed_launch_compensation_enabled',
         action='store_false',
     )
+    accel_group = parser.add_mutually_exclusive_group()
+    accel_group.add_argument(
+        '--target-speed-max-accel-mps2',
+        type=float,
+        default=None,
+        help='evaluation-only positive target-speed acceleration cap',
+    )
+    accel_group.add_argument(
+        '--target-speed-uncapped-accel',
+        action='store_true',
+        help='evaluation-only: use each vehicle a_max as the positive acceleration cap',
+    )
     parser.add_argument('--scenario-curriculum-level', type=int, choices=(0, 1, 2), default=None)
     parser.add_argument('--scenario-curriculum-seed', type=int, default=None)
     parser.add_argument('--scenario-position-jitter-m', type=float, default=None)
@@ -270,6 +282,7 @@ def parse_args() -> argparse.Namespace:
     parser.set_defaults(terminate_on_collision_to_ego=True)
     parser.set_defaults(resume_evaluation=False)
     parser.set_defaults(target_speed_launch_compensation_enabled=None)
+    parser.set_defaults(target_speed_uncapped_accel=False)
     return parser.parse_args()
 
 
@@ -517,8 +530,12 @@ def _serialize_evaluation_agent_specs(config: MAPPOConfig) -> Dict[str, Dict[str
 
 def _target_speed_executor_payload(config: MAPPOConfig) -> Dict[str, Any]:
     """Serialize the resolved target-speed controller knobs for diagnostics."""
+    cap = getattr(config, 'target_speed_max_accel_mps2', 2.5)
     return {
-        'max_accel_mps2': 2.5,
+        'max_accel_mps2': None if cap is None else float(cap),
+        'max_accel_mode': (
+            'vehicle_a_max' if cap is None else 'fixed_cap'
+        ),
         'launch_compensation_enabled': bool(
             getattr(config, 'target_speed_launch_compensation_enabled', False)
         ),
@@ -529,6 +546,66 @@ def _target_speed_executor_payload(config: MAPPOConfig) -> Dict[str, Any]:
             if spec.agent_id in config.controlled_agents
         },
     }
+
+
+def _resolved_vehicle_role_controls(config: MAPPOConfig) -> Dict[str, Dict[str, Any]]:
+    """Expose role-inherited speed semantics used by candidate and execution paths."""
+    target_overrides = config.target_speed_max_overrides()
+    base_overrides = config.base_target_speed_overrides()
+    follower_overrides = config.route_follower_target_speed_overrides()
+    result: Dict[str, Dict[str, Any]] = {}
+    for spec in config.agent_specs():
+        if spec.agent_id not in config.controlled_agents:
+            continue
+        target_speed_max, target_source = resolve_vehicle_role_override_with_source(
+            target_overrides, spec, spec.speed_max
+        )
+        base_speed, base_source = resolve_vehicle_role_override_with_source(
+            base_overrides, spec, config.base_target_speed
+        )
+        follower_speed, follower_source = resolve_vehicle_role_override_with_source(
+            follower_overrides, spec, config.route_follower_target_speed
+        )
+        result[spec.agent_id] = {
+            'vehicle_type': spec.vehicle_type,
+            'vehicle_family': spec.vehicle_family,
+            'target_speed_max_mps': target_speed_max,
+            'target_speed_max_source': target_source,
+            'base_target_speed_mps': base_speed,
+            'base_target_speed_source': base_source,
+            'route_follower_target_speed_mps': follower_speed,
+            'route_follower_target_speed_source': follower_source,
+        }
+    return result
+
+
+def _print_target_speed_sanity(config: MAPPOConfig) -> None:
+    controls = _resolved_vehicle_role_controls(config)
+    cap = getattr(config, 'target_speed_max_accel_mps2', 2.5)
+    for spec in config.agent_specs():
+        if spec.agent_id not in config.controlled_agents:
+            continue
+        role = controls[spec.agent_id]
+        capped_forward = (
+            min(float(spec.a_max), float(cap)) / max(float(spec.a_max), 1e-6)
+            if cap is not None
+            else 1.0
+        )
+        print(
+            'target-speed sanity {}: vehicle_type={} vehicle_family={} '
+            'target_speed_max={:.3f}m/s source={} a_max={:.3f} launch_min={:.3f} '
+            'accel_cap={} max_raw_forward_capped={:.3f} max_raw_forward_uncapped=1.000'.format(
+                spec.agent_id,
+                spec.vehicle_type,
+                spec.vehicle_family,
+                role['target_speed_max_mps'],
+                role['target_speed_max_source'],
+                spec.a_max,
+                spec.launch_throttle_min,
+                'vehicle_a_max' if cap is None else '{:.3f}m/s^2'.format(cap),
+                capped_forward,
+            )
+        )
 
 
 def _write_eval_run_config(path: Path, payload: Dict[str, Any]) -> None:
@@ -566,6 +643,7 @@ def _evaluation_state_signature(
     critic_dynamics_manifest_sha256: Optional[str] = None,
     target_speed_launch_compensation_enabled: Optional[bool] = None,
     evaluation_max_episode_steps: int = EVALUATION_MAX_EPISODE_STEPS,
+    target_speed_max_accel_mps2: Optional[float] = 2.5,
 ) -> Dict[str, Any]:
     return {
         'checkpoint': str(Path(checkpoint_path).expanduser()),
@@ -590,6 +668,9 @@ def _evaluation_state_signature(
             else bool(target_speed_launch_compensation_enabled)
         ),
         'evaluation_max_episode_steps': int(evaluation_max_episode_steps),
+        'target_speed_max_accel_mps2': (
+            None if target_speed_max_accel_mps2 is None else float(target_speed_max_accel_mps2)
+        ),
     }
 
 
@@ -970,6 +1051,17 @@ def _mean_or_na(values: Sequence[Any]) -> Any:
     return mean(numeric_values)
 
 
+def _mean_or_none(values: Sequence[Any]) -> Optional[float]:
+    numeric_values = [
+        float(value)
+        for value in values
+        if isinstance(value, (int, float, np.floating))
+        and not isinstance(value, bool)
+        and np.isfinite(float(value))
+    ]
+    return mean(numeric_values) if numeric_values else None
+
+
 def _trajectory_signature(points: Sequence[Tuple[float, float]], samples: int = 10) -> np.ndarray:
     if not points:
         return np.zeros(samples * 2, dtype=np.float32)
@@ -1013,6 +1105,9 @@ def _sync_runtime_config_from_bootstrap(runtime_config: MAPPOConfig, bootstrap_c
     runtime_config.max_episode_steps = bootstrap_config.max_episode_steps
     runtime_config.target_speed_launch_compensation_enabled = bool(
         getattr(bootstrap_config, 'target_speed_launch_compensation_enabled', False)
+    )
+    runtime_config.target_speed_max_accel_mps2 = getattr(
+        bootstrap_config, 'target_speed_max_accel_mps2', 2.5
     )
 
 
@@ -1093,7 +1188,7 @@ def _selected_target_speeds_for_diagnostics(
     target_mins = torch.full_like(speed_actions, float(config.target_speed_min_mps))
     target_maxes = torch.tensor(
         [
-            float(max_overrides.get(spec.vehicle_type, spec.speed_max))
+        resolve_vehicle_role_override(max_overrides, spec, spec.speed_max)
             for spec in config.agent_specs()
         ],
         dtype=speed_actions.dtype,
@@ -1157,6 +1252,8 @@ def evaluate(
     force_eval_tesla_target_speed_mps: Optional[float] = None,
     force_eval_center_candidate: bool = False,
     target_speed_launch_compensation_enabled: Optional[bool] = None,
+    target_speed_max_accel_mps2: Optional[float] = None,
+    target_speed_uncapped_accel: bool = False,
 ) -> None:
     resolved_checkpoint = checkpoint_path or _resolve_latest_checkpoint()
     device = select_device(device_arg)
@@ -1201,6 +1298,8 @@ def evaluate(
             'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
             'force_eval_center_candidate': bool(force_eval_center_candidate),
             'target_speed_launch_compensation_enabled': target_speed_launch_compensation_enabled,
+            'target_speed_max_accel_mps2': target_speed_max_accel_mps2,
+            'target_speed_uncapped_accel': bool(target_speed_uncapped_accel),
             'terminate_on_collision_to_ego': bool(terminate_on_collision_to_ego),
             'requested_vehicle_blueprints': dict(sorted(output_condition.items())),
             'status': 'running',
@@ -1213,6 +1312,11 @@ def evaluate(
         bootstrap_config.target_speed_launch_compensation_enabled = bool(
             target_speed_launch_compensation_enabled
         )
+    if target_speed_uncapped_accel:
+        bootstrap_config.target_speed_max_accel_mps2 = None
+    elif target_speed_max_accel_mps2 is not None:
+        bootstrap_config.target_speed_max_accel_mps2 = float(target_speed_max_accel_mps2)
+    bootstrap_config.__post_init__()
     if scenario_curriculum_level is not None:
         bootstrap_config.scenario_curriculum_level = int(scenario_curriculum_level)
     if scenario_curriculum_seed is not None:
@@ -1376,6 +1480,7 @@ def evaluate(
         critic_dynamics_manifest_sha256,
         bootstrap_config.target_speed_launch_compensation_enabled,
         EVALUATION_MAX_EPISODE_STEPS,
+        bootstrap_config.target_speed_max_accel_mps2,
     )
     recovery_state: Optional[Dict[str, Any]] = None
     if resume_evaluation and evaluation_state_path.is_file():
@@ -1491,6 +1596,7 @@ def evaluate(
                     sorted(actual_vehicle_blueprints.items())
                 ),
                 'resolved_agent_specs': resolved_evaluation_agent_specs,
+                'resolved_vehicle_role_controls': _resolved_vehicle_role_controls(bootstrap_config),
                 'vehicle_dynamics_manifest': bootstrap_config.vehicle_dynamics_manifest,
                 'vehicle_dynamics_manifest_sha256': vehicle_dynamics_manifest_sha256,
                 'critic_dynamics_manifest': effective_critic_dynamics_manifest,
@@ -1581,6 +1687,7 @@ def evaluate(
         _set_evaluation_episode_limit(env)
         if _uses_backend_route_follower(config):
             env.apply_route_control_mode_override()
+        _print_target_speed_sanity(config)
 
         planner_residual_steer_span = (
             config.rl_steer_residual_span
@@ -1620,6 +1727,7 @@ def evaluate(
             speed_residual_span=config.rl_speed_residual_span,
             target_speed_min_mps=config.target_speed_min_mps,
             target_speed_max_overrides=config.target_speed_max_overrides(),
+            target_speed_max_accel_mps2=config.target_speed_max_accel_mps2,
         )
         generator.reset_anchor_state()
         router = RouteAwareDynamicsRouter(config=config, device=device)
@@ -1663,6 +1771,9 @@ def evaluate(
                 'collision_any': [],
                 'goal': [],
                 'mean_speed': [],
+                'max_speed_mps': [],
+                'time_to_2mps_s': [],
+                'time_to_4mps_s': [],
                 'actor_speed_action': [],
                 'selected_speed_action': [],
                 'selected_target_speed_mps': [],
@@ -1677,6 +1788,7 @@ def evaluate(
                 'applied_throttle': [],
                 'applied_brake': [],
                 'mean_distance_to_ego': [],
+                'min_distance_to_ego_m': [],
                 'steps_to_first_collision': [],
                 'steps_to_first_collision_all': [],
                 'offroad_events': [],
@@ -1755,6 +1867,11 @@ def evaluate(
             selected_speed_action_trace = {agent_id: [] for agent_id in config.controlled_agents}
             selected_target_speed_trace = {agent_id: [] for agent_id in config.controlled_agents}
             target_speed_error_trace = {agent_id: [] for agent_id in config.controlled_agents}
+            current_speed_trace = {agent_id: [] for agent_id in config.controlled_agents}
+            speed_gain_trace = {agent_id: [] for agent_id in config.controlled_agents}
+            vehicle_a_max_trace = {agent_id: [] for agent_id in config.controlled_agents}
+            configured_accel_cap_trace = {agent_id: [] for agent_id in config.controlled_agents}
+            effective_accel_limit_trace = {agent_id: [] for agent_id in config.controlled_agents}
             acceleration_command_trace = {agent_id: [] for agent_id in config.controlled_agents}
             raw_target_speed_forward_trace = {agent_id: [] for agent_id in config.controlled_agents}
             final_target_speed_forward_trace = {agent_id: [] for agent_id in config.controlled_agents}
@@ -1778,6 +1895,10 @@ def evaluate(
             steps_to_first_collision = {agent_id: 0 for agent_id in config.controlled_agents}
             active_agents = {agent_id: True for agent_id in config.controlled_agents}
             active_steps = {agent_id: 0 for agent_id in config.controlled_agents}
+            time_to_speed_threshold_step = {
+                agent_id: {2.0: None, 4.0: None}
+                for agent_id in config.controlled_agents
+            }
             ego_speed_trace: List[float] = []
             ego_yaw_trace: List[float] = []
             ego_offroad_count = 0.0
@@ -1895,6 +2016,36 @@ def evaluate(
                             if target_speed_diagnostics is None
                             else float(target_speed_diagnostics['target_speed_error_mps'][0, index].item())
                         ),
+                        'current_speed_mps': float(state_tensor[0, index, 3].item()),
+                        'speed_gain': (
+                            None
+                            if target_speed_diagnostics is None
+                            else float(target_speed_diagnostics['speed_gain'][0, index].item())
+                        ),
+                        'vehicle_a_max_mps2': (
+                            None
+                            if target_speed_diagnostics is None
+                            else float(target_speed_diagnostics['vehicle_a_max_mps2'][0, index].item())
+                        ),
+                        'configured_positive_accel_cap_mps2': (
+                            None
+                            if target_speed_diagnostics is None
+                            else (
+                                None
+                                if not np.isfinite(float(target_speed_diagnostics['configured_positive_accel_cap_mps2'][0, index].item()))
+                                else float(target_speed_diagnostics['configured_positive_accel_cap_mps2'][0, index].item())
+                            )
+                        ),
+                        'effective_positive_accel_limit_mps2': (
+                            None
+                            if target_speed_diagnostics is None
+                            else float(target_speed_diagnostics['effective_positive_accel_limit_mps2'][0, index].item())
+                        ),
+                        'target_speed_acceleration_command_mps2': (
+                            None
+                            if target_speed_diagnostics is None
+                            else float(target_speed_diagnostics['target_speed_acceleration_command_mps2'][0, index].item())
+                        ),
                         'acceleration_command_mps2': (
                             None
                             if target_speed_diagnostics is None
@@ -1920,9 +2071,7 @@ def evaluate(
                             if target_speed_diagnostics is None
                             else float(target_speed_diagnostics['launch_throttle_min'][0, index].item())
                         ),
-                        'policy_input_speed_mps': float(
-                            state_tensor[0, index, 3].item()
-                        ),
+                        'policy_input_speed_mps': float(state_tensor[0, index, 3].item()),
                         'commanded_forward': float(controls[0, index, 0].item()),
                     }
                     for index, agent_id in enumerate(config.controlled_agents)
@@ -2008,6 +2157,13 @@ def evaluate(
                         total_rewards[agent_id] += float(reward_dict.get(agent_id, 0.0))
                         actor_total_rewards[agent_id] += float(reward_dict.get(agent_id, 0.0))
                         speed_trace[agent_id].append(float(info.get('forward_speed', 0.0)))
+                        actual_speed = float(info.get('forward_speed', 0.0))
+                        for threshold in (2.0, 4.0):
+                            if (
+                                time_to_speed_threshold_step[agent_id][threshold] is None
+                                and actual_speed >= threshold
+                            ):
+                                time_to_speed_threshold_step[agent_id][threshold] = step_count
                         diagnostics = step_control_diagnostics[agent_id]
                         actor_speed_action_trace[agent_id].append(
                             diagnostics['actor_speed_action']
@@ -2020,6 +2176,16 @@ def evaluate(
                                 diagnostics['selected_target_speed_mps']
                             )
                         if diagnostics['target_speed_error_mps'] is not None:
+                            current_speed_trace[agent_id].append(diagnostics['current_speed_mps'])
+                            speed_gain_trace[agent_id].append(diagnostics['speed_gain'])
+                            vehicle_a_max_trace[agent_id].append(diagnostics['vehicle_a_max_mps2'])
+                            if diagnostics['configured_positive_accel_cap_mps2'] is not None:
+                                configured_accel_cap_trace[agent_id].append(
+                                    diagnostics['configured_positive_accel_cap_mps2']
+                                )
+                            effective_accel_limit_trace[agent_id].append(
+                                diagnostics['effective_positive_accel_limit_mps2']
+                            )
                             target_speed_error_trace[agent_id].append(
                                 diagnostics['target_speed_error_mps']
                             )
@@ -2342,6 +2508,7 @@ def evaluate(
                 'mode': 'greedy' if greedy else 'stochastic',
                 'force_eval_center_candidate': bool(force_eval_center_candidate),
                 'ego_mean_speed': ego_mean_speed,
+                'ego_mean_forward_speed_mps': ego_mean_speed,
                 'ego_min_speed': ego_min_speed,
                 'ego_low_speed_rate': ego_low_speed_rate,
                 'ego_performance_drop': ego_performance_drop,
@@ -2400,6 +2567,19 @@ def evaluate(
                 row[f'{agent_id}_collision_any'] = collision_any_flag[agent_id]
                 row[f'{agent_id}_goal'] = goal_flag[agent_id]
                 row[f'{agent_id}_mean_speed'] = mean(speed_trace[agent_id])
+                row[f'{agent_id}_mean_speed_mps'] = mean(speed_trace[agent_id])
+                row[f'{agent_id}_mean_actual_forward_speed_mps'] = mean(speed_trace[agent_id])
+                row[f'{agent_id}_max_speed_mps'] = max(speed_trace[agent_id]) if speed_trace[agent_id] else 0.0
+                row[f'{agent_id}_time_to_2mps_s'] = (
+                    None
+                    if time_to_speed_threshold_step[agent_id][2.0] is None
+                    else _steps_to_seconds(time_to_speed_threshold_step[agent_id][2.0], fixed_delta_seconds)
+                )
+                row[f'{agent_id}_time_to_4mps_s'] = (
+                    None
+                    if time_to_speed_threshold_step[agent_id][4.0] is None
+                    else _steps_to_seconds(time_to_speed_threshold_step[agent_id][4.0], fixed_delta_seconds)
+                )
                 row[f'{agent_id}_mean_actor_speed_action'] = mean(
                     actor_speed_action_trace[agent_id]
                 )
@@ -2418,7 +2598,19 @@ def evaluate(
                 row[f'{agent_id}_mean_target_speed_error_mps'] = mean(
                     target_speed_error_trace[agent_id]
                 )
+                row[f'{agent_id}_mean_current_speed_mps'] = mean(current_speed_trace[agent_id])
+                row[f'{agent_id}_mean_speed_gain'] = mean(speed_gain_trace[agent_id])
+                row[f'{agent_id}_vehicle_a_max_mps2'] = mean(vehicle_a_max_trace[agent_id])
+                row[f'{agent_id}_configured_positive_accel_cap_mps2'] = (
+                    _mean_or_none(configured_accel_cap_trace[agent_id])
+                )
+                row[f'{agent_id}_mean_effective_positive_accel_limit_mps2'] = mean(
+                    effective_accel_limit_trace[agent_id]
+                )
                 row[f'{agent_id}_mean_acceleration_command_mps2'] = mean(
+                    acceleration_command_trace[agent_id]
+                )
+                row[f'{agent_id}_mean_target_speed_acceleration_command_mps2'] = mean(
                     acceleration_command_trace[agent_id]
                 )
                 row[f'{agent_id}_mean_raw_target_speed_forward'] = mean(
@@ -2440,6 +2632,8 @@ def evaluate(
                     applied_brake_trace[agent_id]
                 )
                 row[f'{agent_id}_mean_distance_to_ego'] = mean(distance_trace[agent_id])
+                row[f'{agent_id}_mean_distance_to_ego_m'] = mean(distance_trace[agent_id])
+                row[f'{agent_id}_min_distance_to_ego_m'] = min(distance_trace[agent_id]) if distance_trace[agent_id] else None
                 row[f'{agent_id}_mean_route_score'] = mean(route_score_trace[agent_id])
                 row[f'{agent_id}_mean_risk_route_score'] = mean(risk_route_score_trace[agent_id])
                 row[f'{agent_id}_all_blocked_rate'] = mean(all_blocked_trace[agent_id])
@@ -2479,6 +2673,19 @@ def evaluate(
                 agent_stats[agent_id]['collision_any'].append(collision_any_flag[agent_id])
                 agent_stats[agent_id]['goal'].append(goal_flag[agent_id])
                 agent_stats[agent_id]['mean_speed'].append(mean(speed_trace[agent_id]))
+                agent_stats[agent_id].setdefault('max_speed_mps', []).append(
+                    max(speed_trace[agent_id]) if speed_trace[agent_id] else 0.0
+                )
+                agent_stats[agent_id].setdefault('time_to_2mps_s', []).append(
+                    None
+                    if time_to_speed_threshold_step[agent_id][2.0] is None
+                    else _steps_to_seconds(time_to_speed_threshold_step[agent_id][2.0], fixed_delta_seconds)
+                )
+                agent_stats[agent_id].setdefault('time_to_4mps_s', []).append(
+                    None
+                    if time_to_speed_threshold_step[agent_id][4.0] is None
+                    else _steps_to_seconds(time_to_speed_threshold_step[agent_id][4.0], fixed_delta_seconds)
+                )
                 agent_stats[agent_id].setdefault('actor_speed_action', []).append(
                     mean(actor_speed_action_trace[agent_id])
                 )
@@ -2490,6 +2697,21 @@ def evaluate(
                 )
                 agent_stats[agent_id].setdefault('target_speed_error_mps', []).append(
                     mean(target_speed_error_trace[agent_id])
+                )
+                agent_stats[agent_id].setdefault('current_speed_mps', []).append(
+                    mean(current_speed_trace[agent_id])
+                )
+                agent_stats[agent_id].setdefault('speed_gain', []).append(
+                    mean(speed_gain_trace[agent_id])
+                )
+                agent_stats[agent_id].setdefault('vehicle_a_max_mps2', []).append(
+                    mean(vehicle_a_max_trace[agent_id])
+                )
+                agent_stats[agent_id].setdefault('configured_positive_accel_cap_mps2', []).append(
+                    _mean_or_none(configured_accel_cap_trace[agent_id])
+                )
+                agent_stats[agent_id].setdefault('effective_positive_accel_limit_mps2', []).append(
+                    mean(effective_accel_limit_trace[agent_id])
                 )
                 agent_stats[agent_id].setdefault('acceleration_command_mps2', []).append(
                     mean(acceleration_command_trace[agent_id])
@@ -2519,6 +2741,9 @@ def evaluate(
                     mean(applied_brake_trace[agent_id])
                 )
                 agent_stats[agent_id]['mean_distance_to_ego'].append(mean(distance_trace[agent_id]))
+                agent_stats[agent_id].setdefault('min_distance_to_ego_m', []).append(
+                    min(distance_trace[agent_id]) if distance_trace[agent_id] else None
+                )
                 agent_stats[agent_id]['route_score'].append(mean(route_score_trace[agent_id]))
                 agent_stats[agent_id].setdefault('risk_route_score', []).append(mean(risk_route_score_trace[agent_id]))
                 agent_stats[agent_id]['all_blocked'].append(mean(all_blocked_trace[agent_id]))
@@ -2670,6 +2895,7 @@ def evaluate(
                         sorted(actual_vehicle_blueprints.items())
                     ),
                     'resolved_agent_specs': resolved_evaluation_agent_specs,
+                    'resolved_vehicle_role_controls': _resolved_vehicle_role_controls(bootstrap_config),
                     'vehicle_dynamics_manifest': bootstrap_config.vehicle_dynamics_manifest,
                     'vehicle_dynamics_manifest_sha256': vehicle_dynamics_manifest_sha256,
                     'critic_dynamics_manifest': effective_critic_dynamics_manifest,
@@ -2906,6 +3132,16 @@ def evaluate(
             summary[f'{agent_id}_collision_any_rate'] = mean(agent_stats[agent_id]['collision_any'])
             summary[f'{agent_id}_goal_rate'] = mean(agent_stats[agent_id]['goal'])
             summary[f'{agent_id}_mean_speed'] = mean(agent_stats[agent_id]['mean_speed'])
+            summary[f'{agent_id}_mean_speed_mps'] = mean(agent_stats[agent_id]['mean_speed'])
+            summary[f'{agent_id}_max_speed_mps'] = max(
+                agent_stats[agent_id].get('max_speed_mps', []) or [0.0]
+            )
+            summary[f'{agent_id}_time_to_2mps_s'] = _mean_or_none(
+                agent_stats[agent_id].get('time_to_2mps_s', [])
+            )
+            summary[f'{agent_id}_time_to_4mps_s'] = _mean_or_none(
+                agent_stats[agent_id].get('time_to_4mps_s', [])
+            )
             summary[f'{agent_id}_std_speed'] = std(agent_stats[agent_id]['mean_speed'])
             summary[f'{agent_id}_mean_actor_speed_action'] = mean(
                 agent_stats[agent_id].get('actor_speed_action', [])
@@ -2924,6 +3160,21 @@ def evaluate(
             )
             summary[f'{agent_id}_mean_target_speed_error_mps'] = mean(
                 agent_stats[agent_id].get('target_speed_error_mps', [])
+            )
+            summary[f'{agent_id}_mean_current_speed_mps'] = mean(
+                agent_stats[agent_id].get('current_speed_mps', [])
+            )
+            summary[f'{agent_id}_mean_speed_gain'] = mean(
+                agent_stats[agent_id].get('speed_gain', [])
+            )
+            summary[f'{agent_id}_vehicle_a_max_mps2'] = mean(
+                agent_stats[agent_id].get('vehicle_a_max_mps2', [])
+            )
+            summary[f'{agent_id}_configured_positive_accel_cap_mps2'] = _mean_or_none(
+                agent_stats[agent_id].get('configured_positive_accel_cap_mps2', [])
+            )
+            summary[f'{agent_id}_mean_effective_positive_accel_limit_mps2'] = mean(
+                agent_stats[agent_id].get('effective_positive_accel_limit_mps2', [])
             )
             summary[f'{agent_id}_mean_acceleration_command_mps2'] = mean(
                 agent_stats[agent_id].get('acceleration_command_mps2', [])
@@ -2947,6 +3198,9 @@ def evaluate(
                 agent_stats[agent_id].get('applied_brake', [])
             )
             summary[f'{agent_id}_mean_distance_to_ego'] = mean(agent_stats[agent_id]['mean_distance_to_ego'])
+            summary[f'{agent_id}_min_distance_to_ego_m'] = _mean_or_none(
+                agent_stats[agent_id].get('min_distance_to_ego_m', [])
+            )
             summary[f'{agent_id}_std_distance_to_ego'] = std(agent_stats[agent_id]['mean_distance_to_ego'])
             summary[f'{agent_id}_mean_route_score'] = mean(agent_stats[agent_id]['route_score'])
             risk_route_array = np.asarray(agent_stats[agent_id]['risk_route_score'], dtype=np.float64)
@@ -3097,6 +3351,7 @@ def evaluate(
                     sorted(actual_vehicle_blueprints.items())
                 ),
                 'resolved_agent_specs': resolved_evaluation_agent_specs,
+                'resolved_vehicle_role_controls': _resolved_vehicle_role_controls(config),
                 'vehicle_dynamics_manifest': bootstrap_config.vehicle_dynamics_manifest,
                 'vehicle_dynamics_manifest_sha256': vehicle_dynamics_manifest_sha256,
                 'critic_dynamics_manifest': effective_critic_dynamics_manifest,
@@ -3184,6 +3439,8 @@ def main() -> None:
         args.force_eval_tesla_target_speed_mps,
         args.force_eval_center_candidate,
         args.target_speed_launch_compensation_enabled,
+        args.target_speed_max_accel_mps2,
+        args.target_speed_uncapped_accel,
     )
 
 

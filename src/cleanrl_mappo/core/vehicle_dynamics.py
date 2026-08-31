@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Dict, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 from research.offline_critic_pretrain.phase2_common import DEFAULT_VEHICLE_DYNAMICS
 
@@ -94,6 +94,42 @@ class VehicleDynamicsCatalog:
                 )
             )
         raise KeyError(f"No vehicle dynamics record matched vehicle_type {vehicle_type!r}")
+
+
+def resolve_vehicle_role_override(
+    overrides: Mapping[str, float] | None,
+    spec: Any,
+    default: float,
+) -> float:
+    """Resolve a role-level control override with vehicle-specific precedence.
+
+    Physical dynamics remain blueprint-specific; this helper is only for
+    control semantics intentionally shared by a vehicle family.
+    """
+    values = dict(overrides or {})
+    vehicle_type = str(getattr(spec, "vehicle_type", ""))
+    vehicle_family = str(getattr(spec, "vehicle_family", ""))
+    if vehicle_type in values:
+        return float(values[vehicle_type])
+    if vehicle_family in values:
+        return float(values[vehicle_family])
+    return float(default)
+
+
+def resolve_vehicle_role_override_with_source(
+    overrides: Mapping[str, float] | None,
+    spec: Any,
+    default: float,
+) -> Tuple[float, str]:
+    """Return a role override and whether it came from type, family, or default."""
+    values = dict(overrides or {})
+    vehicle_type = str(getattr(spec, "vehicle_type", ""))
+    vehicle_family = str(getattr(spec, "vehicle_family", ""))
+    if vehicle_type in values:
+        return float(values[vehicle_type]), "vehicle_type"
+    if vehicle_family in values:
+        return float(values[vehicle_family]), "vehicle_family"
+    return float(default), "default"
 
 
 def _legacy_catalog() -> VehicleDynamicsCatalog:

@@ -6,7 +6,8 @@ import torch
 
 from .candidate_generator import CandidateBatch, VectorizedCandidateGenerator, wrap_angle_tensor
 from .planner_refs import PlannerRefBatch, planner_ref_valid_mask
-from .route_control import target_speed_acceleration_command
+from .route_control import TARGET_SPEED_MAX_ACCEL_MPS2, target_speed_acceleration_command
+from .vehicle_dynamics import resolve_vehicle_role_override
 
 PLANNER_LOOKAHEAD_POINT_WEIGHT = 0.7
 PLANNER_LOOKAHEAD_TANGENT_WEIGHT = 0.3
@@ -47,6 +48,7 @@ class RouteAwareCandidateGenerator(VectorizedCandidateGenerator):
         speed_residual_span: float = 0.0,
         target_speed_min_mps: float = 0.0,
         target_speed_max_overrides: Optional[Mapping[str, float]] = None,
+        target_speed_max_accel_mps2: Optional[float] = TARGET_SPEED_MAX_ACCEL_MPS2,
     ) -> None:
         super().__init__(
             agent_specs=agent_specs,
@@ -113,10 +115,19 @@ class RouteAwareCandidateGenerator(VectorizedCandidateGenerator):
         self.target_speed_min_mps = float(target_speed_min_mps)
         if self.target_speed_min_mps < 0.0:
             raise ValueError(f"target_speed_min_mps must be non-negative, got {target_speed_min_mps}")
+        self.target_speed_max_accel_mps2 = (
+            None
+            if target_speed_max_accel_mps2 is None
+            else float(target_speed_max_accel_mps2)
+        )
+        if self.target_speed_max_accel_mps2 is not None and self.target_speed_max_accel_mps2 <= 0.0:
+            raise ValueError("target_speed_max_accel_mps2 must be positive when provided")
         target_speed_overrides = dict(target_speed_max_overrides or {})
         target_speed_maxes = []
         for spec in self.agent_specs:
-            target_speed_max = float(target_speed_overrides.get(spec.vehicle_type, spec.speed_max))
+            target_speed_max = resolve_vehicle_role_override(
+                target_speed_overrides, spec, spec.speed_max
+            )
             if target_speed_max <= self.target_speed_min_mps:
                 raise ValueError(
                     f"target speed max for {spec.vehicle_type!r} must be > target_speed_min_mps, "
@@ -143,7 +154,7 @@ class RouteAwareCandidateGenerator(VectorizedCandidateGenerator):
         super().refresh_agent_specs(agent_specs, base_target_speed_overrides)
         max_overrides = dict(target_speed_max_overrides or {})
         target_speed_maxes = [
-            float(max_overrides.get(spec.vehicle_type, spec.speed_max))
+            resolve_vehicle_role_override(max_overrides, spec, spec.speed_max)
             for spec in self.agent_specs
         ]
         if any(value <= self.target_speed_min_mps for value in target_speed_maxes):
@@ -508,6 +519,7 @@ class RouteAwareCandidateGenerator(VectorizedCandidateGenerator):
                     speed_gain,
                     a_max,
                     brake_max,
+                    positive_accel_cap_mps2=self.target_speed_max_accel_mps2,
                 )
             else:
                 positive_accel = torch.minimum(torch.clamp(speed_gain * speed_error, min=0.0), a_max)

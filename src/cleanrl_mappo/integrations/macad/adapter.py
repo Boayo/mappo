@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 import numpy as np
 
 from ...core.config import MAPPOConfig, normalize_npc_reward_version
+from ...core.vehicle_dynamics import resolve_vehicle_role_override
 from ..protocol import ContinuousMultiAgentEnvBackend, SceneMetadata
 from ..registry import make_env_backend
 from .backend import LegacyMACADBackend
@@ -147,11 +148,10 @@ class MACADAdapter:
         if callable(setter):
             route_follower_speed_overrides = self.config.route_follower_target_speed_overrides()
             target_speed_mps_by_actor = {
-                spec.agent_id: float(
-                    route_follower_speed_overrides.get(
-                        spec.vehicle_type,
-                        self.config.route_follower_target_speed,
-                    )
+                spec.agent_id: resolve_vehicle_role_override(
+                    route_follower_speed_overrides,
+                    spec,
+                    self.config.route_follower_target_speed,
                 )
                 for spec in self.config.agent_specs()
                 if spec.agent_id in self.config.controlled_agents
@@ -404,7 +404,9 @@ class MACADAdapter:
     def _route_base_target_speed(self, agent_id: str) -> float:
         spec = self.agent_specs[agent_id]
         overrides = self.config.route_follower_target_speed_overrides()
-        return float(overrides.get(spec.vehicle_type, self.config.route_follower_target_speed))
+        return resolve_vehicle_role_override(
+            overrides, spec, self.config.route_follower_target_speed
+        )
 
     def _route_actor_obs_features(
         self,

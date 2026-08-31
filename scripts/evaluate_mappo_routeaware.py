@@ -101,6 +101,26 @@ SCRIPT_DIAGNOSTIC_CONDITIONS: dict[str, dict[str, object]] = {
         "vehicle_dynamics_manifest_v3.json",
         "launch_compensation": True,
     },
+    "unseen_v3_role_capped": {
+        "blueprints": {
+            "car2": "vehicle.volkswagen.t2",
+            "car3": "vehicle.citroen.c3",
+        },
+        "manifest": "/home/simplexity/zxr/mappo/mappo/artifacts/shared_ppo_v1/dynamics/"
+        "vehicle_dynamics_manifest_v3.json",
+        "launch_compensation": True,
+        "accel_cap_mps2": 2.5,
+    },
+    "unseen_v3_role_uncapped": {
+        "blueprints": {
+            "car2": "vehicle.volkswagen.t2",
+            "car3": "vehicle.citroen.c3",
+        },
+        "manifest": "/home/simplexity/zxr/mappo/mappo/artifacts/shared_ppo_v1/dynamics/"
+        "vehicle_dynamics_manifest_v3.json",
+        "launch_compensation": True,
+        "accel_cap_mps2": None,
+    },
 }
 SCRIPT_DIAGNOSTIC_CONDITION_KEY = "unseen_v3_raw"
 EVAL_SCRIPT_PROFILES = {
@@ -264,6 +284,8 @@ def build_script_argv(argv: list[str]) -> list[str]:
     evaluation_blueprints = dict(SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS)
     evaluation_manifest = SCRIPT_EVALUATION_VEHICLE_DYNAMICS_MANIFEST
     launch_compensation = None
+    accel_cap_mps2 = None
+    accel_cap_configured = False
     if diagnostic_condition is not None:
         evaluation_blueprints = dict(
             diagnostic_condition.get("blueprints", evaluation_blueprints)
@@ -272,6 +294,9 @@ def build_script_argv(argv: list[str]) -> list[str]:
             "manifest", evaluation_manifest
         )
         launch_compensation = diagnostic_condition.get("launch_compensation")
+        if "accel_cap_mps2" in diagnostic_condition:
+            accel_cap_configured = True
+            accel_cap_mps2 = diagnostic_condition.get("accel_cap_mps2")
     if overrides.get("output_dir") is None:
         output_profile_key = SCRIPT_EVAL_PROFILE_KEY
         if diagnostic_condition is not None:
@@ -325,6 +350,11 @@ def build_script_argv(argv: list[str]) -> list[str]:
         cli_args.append("--target-speed-launch-compensation")
     elif launch_compensation is False:
         cli_args.append("--no-target-speed-launch-compensation")
+    if accel_cap_configured:
+        if accel_cap_mps2 is None:
+            cli_args.append("--target-speed-uncapped-accel")
+        else:
+            cli_args.extend(["--target-speed-max-accel-mps2", str(accel_cap_mps2)])
     for key, value in overrides.items():
         if value is None:
             continue
