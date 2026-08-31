@@ -48,6 +48,19 @@ def target_speed_normalized_forward(
     target_speed: torch.Tensor,
 ) -> torch.Tensor:
     """Use per-vehicle dynamics to produce target-speed route execution control."""
+    return target_speed_control_diagnostics(
+        config,
+        current_speed,
+        target_speed,
+    )["final_forward"]
+
+
+def target_speed_control_diagnostics(
+    config: Any,
+    current_speed: torch.Tensor,
+    target_speed: torch.Tensor,
+) -> Dict[str, torch.Tensor]:
+    """Return target-speed controller intermediates without changing its base law."""
     specs = list(config.agent_specs())
     if current_speed.shape[-1] != len(specs):
         raise ValueError(
@@ -77,7 +90,34 @@ def target_speed_normalized_forward(
         a_max,
         brake_max,
     )
-    return normalized_forward_from_acceleration(acceleration, a_max, brake_max)
+    raw_forward = normalized_forward_from_acceleration(acceleration, a_max, brake_max)
+    launch_throttle_min = torch.tensor(
+        [float(spec.launch_throttle_min) for spec in specs],
+        **tensor_kwargs,
+    ).view(1, -1)
+    launch_throttle_min = torch.clamp(launch_throttle_min, min=0.0, max=1.0)
+    if bool(getattr(config, "target_speed_launch_compensation_enabled", False)):
+        launch_active = (
+            (current_speed < float(getattr(config, "low_speed_threshold", 0.0)))
+            & (target_speed > current_speed)
+        )
+    else:
+        launch_active = torch.zeros_like(current_speed, dtype=torch.bool)
+    final_forward = torch.where(
+        launch_active,
+        torch.maximum(raw_forward, launch_throttle_min),
+        raw_forward,
+    )
+    return {
+        "current_speed_mps": current_speed,
+        "target_speed_mps": target_speed,
+        "target_speed_error_mps": target_speed - current_speed,
+        "acceleration_command_mps2": acceleration,
+        "raw_forward": raw_forward,
+        "launch_throttle_min": launch_throttle_min.expand_as(raw_forward),
+        "launch_compensation_active": launch_active.to(dtype=raw_forward.dtype),
+        "final_forward": final_forward,
+    }
 
 
 @dataclass

@@ -39,6 +39,7 @@ if __package__ in (None, ''):
     )
     from cleanrl_mappo.core.route_control import (
         select_routeaware_controls,
+        target_speed_control_diagnostics,
         target_speed_normalized_forward,
     )
     from cleanrl_mappo.utils.eval_metrics import mean, std, write_csv, write_summary_csv
@@ -69,6 +70,7 @@ else:
     )
     from ..core.route_control import (
         select_routeaware_controls,
+        target_speed_control_diagnostics,
         target_speed_normalized_forward,
     )
     from ..utils.eval_metrics import mean, std, write_csv, write_summary_csv
@@ -215,6 +217,17 @@ def parse_args() -> argparse.Namespace:
             'but execute the actor-centered candidate (minimum center deviation)'
         ),
     )
+    parser.add_argument(
+        '--target-speed-launch-compensation',
+        dest='target_speed_launch_compensation_enabled',
+        action='store_true',
+        help='evaluation-only: apply the calibrated launch throttle floor below low_speed_threshold',
+    )
+    parser.add_argument(
+        '--no-target-speed-launch-compensation',
+        dest='target_speed_launch_compensation_enabled',
+        action='store_false',
+    )
     parser.add_argument('--scenario-curriculum-level', type=int, choices=(0, 1, 2), default=None)
     parser.add_argument('--scenario-curriculum-seed', type=int, default=None)
     parser.add_argument('--scenario-position-jitter-m', type=float, default=None)
@@ -255,6 +268,7 @@ def parse_args() -> argparse.Namespace:
     parser.set_defaults(greedy=False)
     parser.set_defaults(terminate_on_collision_to_ego=True)
     parser.set_defaults(resume_evaluation=False)
+    parser.set_defaults(target_speed_launch_compensation_enabled=None)
     return parser.parse_args()
 
 
@@ -500,6 +514,22 @@ def _serialize_evaluation_agent_specs(config: MAPPOConfig) -> Dict[str, Dict[str
     }
 
 
+def _target_speed_executor_payload(config: MAPPOConfig) -> Dict[str, Any]:
+    """Serialize the resolved target-speed controller knobs for diagnostics."""
+    return {
+        'max_accel_mps2': 2.5,
+        'launch_compensation_enabled': bool(
+            getattr(config, 'target_speed_launch_compensation_enabled', False)
+        ),
+        'low_speed_threshold_mps': float(getattr(config, 'low_speed_threshold', 0.0)),
+        'resolved_launch_throttle_min': {
+            spec.agent_id: float(spec.launch_throttle_min)
+            for spec in config.agent_specs()
+            if spec.agent_id in config.controlled_agents
+        },
+    }
+
+
 def _write_eval_run_config(path: Path, payload: Dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding='utf-8')
 
@@ -533,6 +563,7 @@ def _evaluation_state_signature(
     evaluation_vehicle_blueprints: Optional[Mapping[str, str]] = None,
     vehicle_dynamics_manifest_sha256: Optional[str] = None,
     critic_dynamics_manifest_sha256: Optional[str] = None,
+    target_speed_launch_compensation_enabled: Optional[bool] = None,
 ) -> Dict[str, Any]:
     return {
         'checkpoint': str(Path(checkpoint_path).expanduser()),
@@ -551,6 +582,11 @@ def _evaluation_state_signature(
         ),
         'vehicle_dynamics_manifest_sha256': vehicle_dynamics_manifest_sha256,
         'critic_dynamics_manifest_sha256': critic_dynamics_manifest_sha256,
+        'target_speed_launch_compensation_enabled': (
+            None
+            if target_speed_launch_compensation_enabled is None
+            else bool(target_speed_launch_compensation_enabled)
+        ),
     }
 
 
@@ -935,6 +971,9 @@ def _sync_runtime_config_from_bootstrap(runtime_config: MAPPOConfig, bootstrap_c
     )
     runtime_config.fixed_delta_seconds = bootstrap_config.fixed_delta_seconds
     runtime_config.max_episode_steps = bootstrap_config.max_episode_steps
+    runtime_config.target_speed_launch_compensation_enabled = bool(
+        getattr(bootstrap_config, 'target_speed_launch_compensation_enabled', False)
+    )
 
 
 def _force_eval_tesla_target_speed(
@@ -1077,6 +1116,7 @@ def evaluate(
     resume_evaluation: bool = False,
     force_eval_tesla_target_speed_mps: Optional[float] = None,
     force_eval_center_candidate: bool = False,
+    target_speed_launch_compensation_enabled: Optional[bool] = None,
 ) -> None:
     resolved_checkpoint = checkpoint_path or _resolve_latest_checkpoint()
     device = select_device(device_arg)
@@ -1119,6 +1159,7 @@ def evaluate(
             'eval_start_jitter': dict(jitter_config),
             'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
             'force_eval_center_candidate': bool(force_eval_center_candidate),
+            'target_speed_launch_compensation_enabled': target_speed_launch_compensation_enabled,
             'terminate_on_collision_to_ego': bool(terminate_on_collision_to_ego),
             'requested_vehicle_blueprints': dict(sorted(output_condition.items())),
             'status': 'running',
@@ -1127,6 +1168,10 @@ def evaluate(
     print(f'evaluation output dir: {output_root}')
 
     bootstrap_config = load_config_from_checkpoint_path(resolved_checkpoint, device)
+    if target_speed_launch_compensation_enabled is not None:
+        bootstrap_config.target_speed_launch_compensation_enabled = bool(
+            target_speed_launch_compensation_enabled
+        )
     if scenario_curriculum_level is not None:
         bootstrap_config.scenario_curriculum_level = int(scenario_curriculum_level)
     if scenario_curriculum_seed is not None:
@@ -1288,6 +1333,7 @@ def evaluate(
         evaluation_vehicle_blueprints,
         vehicle_dynamics_manifest_sha256,
         critic_dynamics_manifest_sha256,
+        bootstrap_config.target_speed_launch_compensation_enabled,
     )
     recovery_state: Optional[Dict[str, Any]] = None
     if resume_evaluation and evaluation_state_path.is_file():
@@ -1328,6 +1374,7 @@ def evaluate(
             'eval_start_jitter': dict(jitter_config),
             'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
             'force_eval_center_candidate': bool(force_eval_center_candidate),
+            'target_speed_executor': _target_speed_executor_payload(bootstrap_config),
             'terminate_on_collision_to_ego': bool(terminate_on_collision_to_ego),
             'resume_evaluation': bool(resume_evaluation),
             'requested_vehicle_blueprints': dict(
@@ -1389,6 +1436,7 @@ def evaluate(
                 'eval_start_jitter': dict(jitter_config),
                 'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
                 'force_eval_center_candidate': bool(force_eval_center_candidate),
+                'target_speed_executor': _target_speed_executor_payload(bootstrap_config),
                 'terminate_on_collision_to_ego': bool(terminate_on_collision_to_ego),
                 'resume_evaluation': bool(resume_evaluation),
                 'requested_vehicle_blueprints': dict(
@@ -1572,6 +1620,12 @@ def evaluate(
                 'actor_speed_action': [],
                 'selected_speed_action': [],
                 'selected_target_speed_mps': [],
+                'target_speed_error_mps': [],
+                'acceleration_command_mps2': [],
+                'raw_target_speed_forward': [],
+                'final_target_speed_forward': [],
+                'launch_compensation_active': [],
+                'launch_throttle_min': [],
                 'policy_input_speed_mps': [],
                 'commanded_forward': [],
                 'applied_throttle': [],
@@ -1653,6 +1707,12 @@ def evaluate(
             actor_speed_action_trace = {agent_id: [] for agent_id in config.controlled_agents}
             selected_speed_action_trace = {agent_id: [] for agent_id in config.controlled_agents}
             selected_target_speed_trace = {agent_id: [] for agent_id in config.controlled_agents}
+            target_speed_error_trace = {agent_id: [] for agent_id in config.controlled_agents}
+            acceleration_command_trace = {agent_id: [] for agent_id in config.controlled_agents}
+            raw_target_speed_forward_trace = {agent_id: [] for agent_id in config.controlled_agents}
+            final_target_speed_forward_trace = {agent_id: [] for agent_id in config.controlled_agents}
+            launch_compensation_active_trace = {agent_id: [] for agent_id in config.controlled_agents}
+            launch_throttle_min_trace = {agent_id: [] for agent_id in config.controlled_agents}
             policy_input_speed_trace = {agent_id: [] for agent_id in config.controlled_agents}
             commanded_forward_trace = {agent_id: [] for agent_id in config.controlled_agents}
             applied_throttle_trace = {agent_id: [] for agent_id in config.controlled_agents}
@@ -1765,6 +1825,13 @@ def evaluate(
                         execution_routing,
                         control_selection.selected_backend_actions,
                     )
+                    target_speed_diagnostics = None
+                    if selected_target_speeds is not None:
+                        target_speed_diagnostics = target_speed_control_diagnostics(
+                            config,
+                            torch.clamp(state_tensor[..., 3], min=0.0),
+                            selected_target_speeds,
+                        )
                 step_control_diagnostics = {
                     agent_id: {
                         'actor_speed_action': float(actions[0, index, 0].item()),
@@ -1775,6 +1842,36 @@ def evaluate(
                             None
                             if selected_target_speeds is None
                             else float(selected_target_speeds[0, index].item())
+                        ),
+                        'target_speed_error_mps': (
+                            None
+                            if target_speed_diagnostics is None
+                            else float(target_speed_diagnostics['target_speed_error_mps'][0, index].item())
+                        ),
+                        'acceleration_command_mps2': (
+                            None
+                            if target_speed_diagnostics is None
+                            else float(target_speed_diagnostics['acceleration_command_mps2'][0, index].item())
+                        ),
+                        'raw_target_speed_forward': (
+                            None
+                            if target_speed_diagnostics is None
+                            else float(target_speed_diagnostics['raw_forward'][0, index].item())
+                        ),
+                        'final_target_speed_forward': (
+                            None
+                            if target_speed_diagnostics is None
+                            else float(target_speed_diagnostics['final_forward'][0, index].item())
+                        ),
+                        'launch_compensation_active': (
+                            None
+                            if target_speed_diagnostics is None
+                            else float(target_speed_diagnostics['launch_compensation_active'][0, index].item())
+                        ),
+                        'launch_throttle_min': (
+                            None
+                            if target_speed_diagnostics is None
+                            else float(target_speed_diagnostics['launch_throttle_min'][0, index].item())
                         ),
                         'policy_input_speed_mps': float(
                             state_tensor[0, index, 3].item()
@@ -1874,6 +1971,25 @@ def evaluate(
                         if diagnostics['selected_target_speed_mps'] is not None:
                             selected_target_speed_trace[agent_id].append(
                                 diagnostics['selected_target_speed_mps']
+                            )
+                        if diagnostics['target_speed_error_mps'] is not None:
+                            target_speed_error_trace[agent_id].append(
+                                diagnostics['target_speed_error_mps']
+                            )
+                            acceleration_command_trace[agent_id].append(
+                                diagnostics['acceleration_command_mps2']
+                            )
+                            raw_target_speed_forward_trace[agent_id].append(
+                                diagnostics['raw_target_speed_forward']
+                            )
+                            final_target_speed_forward_trace[agent_id].append(
+                                diagnostics['final_target_speed_forward']
+                            )
+                            launch_compensation_active_trace[agent_id].append(
+                                diagnostics['launch_compensation_active']
+                            )
+                            launch_throttle_min_trace[agent_id].append(
+                                diagnostics['launch_throttle_min']
                             )
                         policy_input_speed_trace[agent_id].append(
                             diagnostics['policy_input_speed_mps']
@@ -2252,6 +2368,24 @@ def evaluate(
                 row[f'{agent_id}_mean_commanded_forward'] = mean(
                     commanded_forward_trace[agent_id]
                 )
+                row[f'{agent_id}_mean_target_speed_error_mps'] = mean(
+                    target_speed_error_trace[agent_id]
+                )
+                row[f'{agent_id}_mean_acceleration_command_mps2'] = mean(
+                    acceleration_command_trace[agent_id]
+                )
+                row[f'{agent_id}_mean_raw_target_speed_forward'] = mean(
+                    raw_target_speed_forward_trace[agent_id]
+                )
+                row[f'{agent_id}_mean_final_target_speed_forward'] = mean(
+                    final_target_speed_forward_trace[agent_id]
+                )
+                row[f'{agent_id}_launch_compensation_rate'] = mean(
+                    launch_compensation_active_trace[agent_id]
+                )
+                row[f'{agent_id}_launch_throttle_min'] = mean(
+                    launch_throttle_min_trace[agent_id]
+                )
                 row[f'{agent_id}_mean_applied_throttle'] = mean(
                     applied_throttle_trace[agent_id]
                 )
@@ -2306,6 +2440,24 @@ def evaluate(
                 )
                 agent_stats[agent_id].setdefault('selected_target_speed_mps', []).append(
                     mean(selected_target_speed_trace[agent_id])
+                )
+                agent_stats[agent_id].setdefault('target_speed_error_mps', []).append(
+                    mean(target_speed_error_trace[agent_id])
+                )
+                agent_stats[agent_id].setdefault('acceleration_command_mps2', []).append(
+                    mean(acceleration_command_trace[agent_id])
+                )
+                agent_stats[agent_id].setdefault('raw_target_speed_forward', []).append(
+                    mean(raw_target_speed_forward_trace[agent_id])
+                )
+                agent_stats[agent_id].setdefault('final_target_speed_forward', []).append(
+                    mean(final_target_speed_forward_trace[agent_id])
+                )
+                agent_stats[agent_id].setdefault('launch_compensation_active', []).append(
+                    mean(launch_compensation_active_trace[agent_id])
+                )
+                agent_stats[agent_id].setdefault('launch_throttle_min', []).append(
+                    mean(launch_throttle_min_trace[agent_id])
                 )
                 agent_stats[agent_id].setdefault('policy_input_speed_mps', []).append(
                     mean(policy_input_speed_trace[agent_id])
@@ -2461,6 +2613,7 @@ def evaluate(
                     'eval_start_jitter': dict(jitter_config),
                     'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
                     'force_eval_center_candidate': bool(force_eval_center_candidate),
+                    'target_speed_executor': _target_speed_executor_payload(bootstrap_config),
                     'terminate_on_collision_to_ego': bool(terminate_on_collision_to_ego),
                     'requested_vehicle_blueprints': dict(
                         sorted(evaluation_vehicle_blueprints.items())
@@ -2622,6 +2775,7 @@ def evaluate(
             'mode': 'greedy' if greedy else 'stochastic',
             'device': str(device),
             'force_eval_center_candidate': bool(force_eval_center_candidate),
+            'target_speed_executor': _target_speed_executor_payload(config),
             'router_temperature': eval_router_temperature,
             'router_resample': config.router_resample,
             'trajectory_cluster_count': trajectory_cluster_count,
@@ -2719,6 +2873,24 @@ def evaluate(
             )
             summary[f'{agent_id}_mean_commanded_forward'] = mean(
                 agent_stats[agent_id].get('commanded_forward', [])
+            )
+            summary[f'{agent_id}_mean_target_speed_error_mps'] = mean(
+                agent_stats[agent_id].get('target_speed_error_mps', [])
+            )
+            summary[f'{agent_id}_mean_acceleration_command_mps2'] = mean(
+                agent_stats[agent_id].get('acceleration_command_mps2', [])
+            )
+            summary[f'{agent_id}_mean_raw_target_speed_forward'] = mean(
+                agent_stats[agent_id].get('raw_target_speed_forward', [])
+            )
+            summary[f'{agent_id}_mean_final_target_speed_forward'] = mean(
+                agent_stats[agent_id].get('final_target_speed_forward', [])
+            )
+            summary[f'{agent_id}_launch_compensation_rate'] = mean(
+                agent_stats[agent_id].get('launch_compensation_active', [])
+            )
+            summary[f'{agent_id}_launch_throttle_min'] = mean(
+                agent_stats[agent_id].get('launch_throttle_min', [])
             )
             summary[f'{agent_id}_mean_applied_throttle'] = mean(
                 agent_stats[agent_id].get('applied_throttle', [])
@@ -2867,6 +3039,7 @@ def evaluate(
                 'eval_start_jitter': dict(jitter_config),
                 'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
                 'force_eval_center_candidate': bool(force_eval_center_candidate),
+                'target_speed_executor': _target_speed_executor_payload(config),
                 'terminate_on_collision_to_ego': bool(terminate_on_collision_to_ego),
                 'requested_vehicle_blueprints': dict(
                     sorted(evaluation_vehicle_blueprints.items())
@@ -2961,6 +3134,7 @@ def main() -> None:
         args.resume_evaluation,
         args.force_eval_tesla_target_speed_mps,
         args.force_eval_center_candidate,
+        args.target_speed_launch_compensation_enabled,
     )
 
 

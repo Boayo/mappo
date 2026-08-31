@@ -320,6 +320,7 @@ class MAPPOConfig:
     carlacola_base_target_speed: float | None = None
     tesla_base_target_speed: float | None = None
     low_speed_threshold: float = 1.0
+    target_speed_launch_compensation_enabled: bool = False
     min_lookahead_distance: float = 3.0
     max_lookahead_distance: float = 6.0
     mix_speed_start: float = 0.8
@@ -465,6 +466,9 @@ class MAPPOConfig:
                 raise ValueError(f'{name} must be positive when provided, got {value}')
         if self.low_speed_threshold < 0.0:
             raise ValueError(f'low_speed_threshold must be non-negative, got {self.low_speed_threshold}')
+        self.target_speed_launch_compensation_enabled = bool(
+            self.target_speed_launch_compensation_enabled
+        )
         if float(self.min_lookahead_distance) < 0.0:
             raise ValueError(
                 f'min_lookahead_distance must be non-negative, got {self.min_lookahead_distance}'

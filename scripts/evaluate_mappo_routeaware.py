@@ -62,6 +62,47 @@ SCRIPT_EVALUATION_VEHICLE_DYNAMICS_MANIFEST: str | None = (
     "vehicle_dynamics_manifest_v3.json"
 )
 SCRIPT_EVALUATION_VEHICLE_DYNAMICS_SOURCE = "carla_calibrated"
+# Reusable causal-diagnostic conditions. Change SCRIPT_DIAGNOSTIC_CONDITION_KEY
+# to compare launch compensation and dynamics-manifest variants.
+SCRIPT_DIAGNOSTIC_CONDITIONS: dict[str, dict[str, object]] = {
+    "seen_old_raw": {
+        "blueprints": {
+            "car2": "vehicle.carlamotors.carlacola",
+            "car3": "vehicle.tesla.model3",
+        },
+        "manifest": "/home/simplexity/zxr/mappo/mappo/logs/vehicle_dynamics/"
+        "town03_default_calibration/calibrated_vehicle_dynamics.json",
+        "launch_compensation": False,
+    },
+    "seen_v3_raw": {
+        "blueprints": {
+            "car2": "vehicle.carlamotors.carlacola",
+            "car3": "vehicle.tesla.model3",
+        },
+        "manifest": "/home/simplexity/zxr/mappo/mappo/artifacts/shared_ppo_v1/dynamics/"
+        "vehicle_dynamics_manifest_v3.json",
+        "launch_compensation": False,
+    },
+    "seen_v3_launch": {
+        "blueprints": {
+            "car2": "vehicle.carlamotors.carlacola",
+            "car3": "vehicle.tesla.model3",
+        },
+        "manifest": "/home/simplexity/zxr/mappo/mappo/artifacts/shared_ppo_v1/dynamics/"
+        "vehicle_dynamics_manifest_v3.json",
+        "launch_compensation": True,
+    },
+    "unseen_v3_launch": {
+        "blueprints": {
+            "car2": "vehicle.volkswagen.t2",
+            "car3": "vehicle.citroen.c3",
+        },
+        "manifest": "/home/simplexity/zxr/mappo/mappo/artifacts/shared_ppo_v1/dynamics/"
+        "vehicle_dynamics_manifest_v3.json",
+        "launch_compensation": True,
+    },
+}
+SCRIPT_DIAGNOSTIC_CONDITION_KEY = "unseen_v3_raw"
 EVAL_SCRIPT_PROFILES = {
     # Use this first to compare candidate checkpoints.  It preserves the
     # training episode boundary (a collision does not terminate the episode).
@@ -217,13 +258,33 @@ def build_script_argv(argv: list[str]) -> list[str]:
     checkpoint_path = SCRIPT_CHECKPOINT_PATH or str(resolve_latest_scene_checkpoint(scene))
     overrides = resolve_eval_profile(SCRIPT_EVAL_PROFILE_KEY)
     overrides.update(SCRIPT_EVAL_OVERRIDES)
+    diagnostic_condition = SCRIPT_DIAGNOSTIC_CONDITIONS.get(
+        SCRIPT_DIAGNOSTIC_CONDITION_KEY
+    )
+    evaluation_blueprints = dict(SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS)
+    evaluation_manifest = SCRIPT_EVALUATION_VEHICLE_DYNAMICS_MANIFEST
+    launch_compensation = None
+    if diagnostic_condition is not None:
+        evaluation_blueprints = dict(
+            diagnostic_condition.get("blueprints", evaluation_blueprints)
+        )
+        evaluation_manifest = diagnostic_condition.get(
+            "manifest", evaluation_manifest
+        )
+        launch_compensation = diagnostic_condition.get("launch_compensation")
     if overrides.get("output_dir") is None:
+        output_profile_key = SCRIPT_EVAL_PROFILE_KEY
+        if diagnostic_condition is not None:
+            output_profile_key = "{0}_{1}".format(
+                SCRIPT_EVAL_PROFILE_KEY,
+                SCRIPT_DIAGNOSTIC_CONDITION_KEY,
+            )
         overrides["output_dir"] = str(
             _default_script_output_dir(
                 checkpoint_path,
                 scene.key,
-                SCRIPT_EVAL_PROFILE_KEY,
-                SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS,
+                output_profile_key,
+                evaluation_blueprints,
             )
         )
     cli_args = [argv[0], checkpoint_path]
@@ -237,7 +298,7 @@ def build_script_argv(argv: list[str]) -> list[str]:
         cli_args.extend(["--route-score-threshold-manifest", str(SCRIPT_ROUTE_SCORE_THRESHOLD_MANIFEST)])
     effective_vehicle_dynamics_source = (
         SCRIPT_EVALUATION_VEHICLE_DYNAMICS_SOURCE
-        if SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS
+        if evaluation_blueprints
         else SCRIPT_VEHICLE_DYNAMICS_SOURCE
     )
     if effective_vehicle_dynamics_source is not None:
@@ -248,20 +309,22 @@ def build_script_argv(argv: list[str]) -> list[str]:
             ]
         )
     effective_vehicle_dynamics_manifest = (
-        SCRIPT_EVALUATION_VEHICLE_DYNAMICS_MANIFEST
-        if SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS
+        evaluation_manifest
+        if evaluation_blueprints
         else SCRIPT_VEHICLE_DYNAMICS_MANIFEST
     )
     if effective_vehicle_dynamics_manifest is not None:
         cli_args.extend(
             ["--vehicle-dynamics-manifest", str(effective_vehicle_dynamics_manifest)]
         )
-    for agent_id, blueprint in sorted(
-        SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS.items()
-    ):
+    for agent_id, blueprint in sorted(evaluation_blueprints.items()):
         cli_args.extend(
             ["--evaluation-agent-blueprint", "{}={}".format(agent_id, blueprint)]
         )
+    if launch_compensation is True:
+        cli_args.append("--target-speed-launch-compensation")
+    elif launch_compensation is False:
+        cli_args.append("--no-target-speed-launch-compensation")
     for key, value in overrides.items():
         if value is None:
             continue
@@ -488,10 +551,15 @@ if __name__ == '__main__':
         print(
             "Right-click evaluation vehicles:",
             json.dumps(
-                SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS,
+                dict(
+                    SCRIPT_DIAGNOSTIC_CONDITIONS.get(
+                        SCRIPT_DIAGNOSTIC_CONDITION_KEY, {}
+                    ).get("blueprints", SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS)
+                ),
                 sort_keys=True,
             ),
         )
+        print("Right-click diagnostic condition:", SCRIPT_DIAGNOSTIC_CONDITION_KEY)
         print("Resolved argv:", " ".join(resolved_argv))
         supervised_command = [sys.executable, str(_THIS_FILE)] + resolved_argv[1:]
         _run_supervised(supervised_command, max(0, int(SCRIPT_MAX_AUTO_RESTARTS)))

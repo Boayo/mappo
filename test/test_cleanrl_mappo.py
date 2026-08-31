@@ -6883,7 +6883,7 @@ def test_target_speed_dynamics_normalization_uses_per_vehicle_limits():
     config = MAPPOConfig()
     specs = config.agent_specs()
     current_speed = torch.zeros((1, 2), dtype=torch.float32)
-    target_speed = torch.tensor([[6.0, 6.0]], dtype=torch.float32)
+    target_speed = torch.tensor([[0.1, 0.1]], dtype=torch.float32)
 
     forward = route_control.target_speed_normalized_forward(
         config,
@@ -6920,6 +6920,46 @@ def test_target_speed_dynamics_normalization_handles_braking_zero_and_saturation
 
     assert acceleration[0].tolist() == pytest.approx([2.5, -5.0, 0.0])
     assert forward[0].tolist() == pytest.approx([0.625, -1.0, 0.0])
+
+
+def test_target_speed_launch_compensation_is_low_speed_floor_only():
+    route_control = importlib.import_module("cleanrl_mappo.core.route_control")
+    base = MAPPOConfig(
+        target_speed_launch_compensation_enabled=False,
+        low_speed_threshold=1.0,
+    )
+    current_speed = torch.tensor([[0.0, 0.0]], dtype=torch.float32)
+    target_speed = torch.tensor([[6.0, 6.0]], dtype=torch.float32)
+    raw = route_control.target_speed_control_diagnostics(
+        base, current_speed, target_speed
+    )
+    enabled = dataclasses.replace(
+        base,
+        target_speed_launch_compensation_enabled=True,
+    )
+    compensated = route_control.target_speed_control_diagnostics(
+        enabled, current_speed, target_speed
+    )
+    assert torch.allclose(raw["final_forward"], raw["raw_forward"])
+    specs = base.agent_specs()
+    assert compensated["final_forward"][0, 0].item() == pytest.approx(
+        specs[0].launch_throttle_min
+    )
+    assert compensated["final_forward"][0, 1].item() == pytest.approx(
+        specs[1].launch_throttle_min
+    )
+    assert torch.all(compensated["final_forward"] >= compensated["raw_forward"])
+
+    cruising = route_control.target_speed_control_diagnostics(
+        enabled, torch.tensor([[1.0, 2.0]]), target_speed
+    )
+    assert torch.allclose(cruising["final_forward"], cruising["raw_forward"])
+
+    braking = route_control.target_speed_control_diagnostics(
+        enabled, torch.tensor([[2.0, 2.0]]), torch.tensor([[0.0, 0.0]])
+    )
+    assert torch.all(braking["final_forward"] <= 0.0)
+    assert torch.all(braking["launch_compensation_active"] == 0.0)
 
 
 def test_router_aware_joint_logprob_and_candidate_backend_gather():
@@ -8411,6 +8451,43 @@ def test_evaluate_routeaware_wrapper_injects_per_agent_vehicle_condition(monkeyp
     assert argv[argv.index("--vehicle-dynamics-manifest") + 1] == str(formal_manifest)
     output_dir = argv[argv.index("--output-dir") + 1]
     assert "car2-volkswagen_t2_car3-citroen_c3" in output_dir
+
+
+def test_evaluate_routeaware_wrapper_diagnostic_conditions(monkeypatch):
+    evaluate_wrapper = importlib.import_module("scripts.evaluate_mappo_routeaware")
+    fake_checkpoint = ROOT / "logs" / "cleanrl_mappo" / "intersection2npc_demo" / "checkpoints" / "mappo_step_10.pt"
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_CHECKPOINT_PATH", str(fake_checkpoint))
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EVAL_OVERRIDES", {"episodes": 5})
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EXTRA_ARGS", [])
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_DIAGNOSTIC_CONDITION_KEY", "seen_v3_raw")
+    argv = evaluate_wrapper.build_script_argv(["evaluate_mappo_routeaware.py"])
+    assert "--no-target-speed-launch-compensation" in argv
+    assert "car2=vehicle.carlamotors.carlacola" in argv
+    assert "car3=vehicle.tesla.model3" in argv
+    assert "vehicle_dynamics_manifest_v3.json" in argv[argv.index("--vehicle-dynamics-manifest") + 1]
+
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_DIAGNOSTIC_CONDITION_KEY", "seen_v3_launch")
+    argv = evaluate_wrapper.build_script_argv(["evaluate_mappo_routeaware.py"])
+    assert "--target-speed-launch-compensation" in argv
+    assert "--no-target-speed-launch-compensation" not in argv
+
+
+def test_target_speed_launch_compensation_changes_evaluation_signature():
+    eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
+    common = dict(
+        checkpoint_path="checkpoint.pt",
+        controlled_agents=["car2", "car3"],
+        greedy=False,
+        terminate_on_collision_to_ego=False,
+        jitter_config={"enabled": False},
+    )
+    off = eval_routeaware_cli._evaluation_state_signature(
+        **common, target_speed_launch_compensation_enabled=False
+    )
+    on = eval_routeaware_cli._evaluation_state_signature(
+        **common, target_speed_launch_compensation_enabled=True
+    )
+    assert off != on
 
 
 def test_evaluate_routeaware_wrapper_defaults_to_randomized_geometry_report(monkeypatch):

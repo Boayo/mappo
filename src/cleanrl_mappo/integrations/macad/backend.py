@@ -120,13 +120,22 @@ class LegacyMACADBackend:
         if blueprint is None:
             pool = actor_cfg.get("vehicle_blueprint_pool") or []
             blueprint = pool[0] if pool else None
+        evaluation_overrides = dict(
+            getattr(self._config, "_evaluation_vehicle_blueprints_by_agent", {})
+            or {}
+        )
+        launch_throttle_min = (
+            None
+            if agent_id in evaluation_overrides
+            else actor_cfg.get("launch_throttle_min")
+        )
         return build_agent_spec(
             agent_id=agent_id,
             vehicle_type=vehicle_type,
             vehicle_family=str(actor_cfg.get("vehicle_family", vehicle_type)),
             blueprint=blueprint,
             dynamics_critic_type=str(actor_cfg.get("dynamics_critic_type", vehicle_type)),
-            launch_throttle_min=actor_cfg.get("launch_throttle_min"),
+            launch_throttle_min=launch_throttle_min,
             entity_kind="car" if str(actor_cfg.get("type", "")).startswith("vehicle") else str(actor_cfg.get("type", "car")),
             vehicle_dynamics_source=self._config.vehicle_dynamics_source,
             vehicle_dynamics_manifest=self._config.vehicle_dynamics_manifest,
