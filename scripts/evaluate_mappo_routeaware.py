@@ -122,7 +122,7 @@ SCRIPT_DIAGNOSTIC_CONDITIONS: dict[str, dict[str, object]] = {
         "accel_cap_mps2": None,
     },
 }
-SCRIPT_DIAGNOSTIC_CONDITION_KEY = "unseen_v3_raw"
+SCRIPT_DIAGNOSTIC_CONDITION_KEY = "unseen_v3_role_capped"
 EVAL_SCRIPT_PROFILES = {
     # Use this first to compare candidate checkpoints.  It preserves the
     # training episode boundary (a collision does not terminate the episode).
@@ -207,6 +207,21 @@ def resolve_eval_profile(profile_key: str) -> dict[str, object]:
     return dict(profile)
 
 
+def resolve_script_diagnostic_condition() -> dict[str, object] | None:
+    """Resolve the configured diagnostic condition without silent fallback."""
+    requested_key = SCRIPT_DIAGNOSTIC_CONDITION_KEY
+    if not requested_key:
+        return None
+    try:
+        return SCRIPT_DIAGNOSTIC_CONDITIONS[requested_key]
+    except KeyError as exc:
+        available_keys = ", ".join(sorted(SCRIPT_DIAGNOSTIC_CONDITIONS))
+        raise ValueError(
+            "Unknown diagnostic condition requested key {!r}; available "
+            "diagnostic keys: {}".format(requested_key, available_keys)
+        ) from exc
+
+
 def _default_script_output_dir(
     checkpoint_path: str,
     scene_key: str,
@@ -278,9 +293,7 @@ def build_script_argv(argv: list[str]) -> list[str]:
     checkpoint_path = SCRIPT_CHECKPOINT_PATH or str(resolve_latest_scene_checkpoint(scene))
     overrides = resolve_eval_profile(SCRIPT_EVAL_PROFILE_KEY)
     overrides.update(SCRIPT_EVAL_OVERRIDES)
-    diagnostic_condition = SCRIPT_DIAGNOSTIC_CONDITIONS.get(
-        SCRIPT_DIAGNOSTIC_CONDITION_KEY
-    )
+    diagnostic_condition = resolve_script_diagnostic_condition()
     evaluation_blueprints = dict(SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS)
     evaluation_manifest = SCRIPT_EVALUATION_VEHICLE_DYNAMICS_MANIFEST
     launch_compensation = None
@@ -560,6 +573,7 @@ if __name__ == '__main__':
     original_argv = list(sys.argv)
     resolved_argv = apply_script_defaults()
     if len(original_argv) == 1:
+        diagnostic_condition = resolve_script_diagnostic_condition()
         scene = resolve_script_scene(SCRIPT_SCENE_KEY)
         validate_right_click_checkpoint(resolved_argv[1], scene)
         print("Right-click eval profile:", SCRIPT_EVAL_PROFILE_KEY)
@@ -582,9 +596,9 @@ if __name__ == '__main__':
             "Right-click evaluation vehicles:",
             json.dumps(
                 dict(
-                    SCRIPT_DIAGNOSTIC_CONDITIONS.get(
-                        SCRIPT_DIAGNOSTIC_CONDITION_KEY, {}
-                    ).get("blueprints", SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS)
+                    (diagnostic_condition or {}).get(
+                        "blueprints", SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS
+                    )
                 ),
                 sort_keys=True,
             ),

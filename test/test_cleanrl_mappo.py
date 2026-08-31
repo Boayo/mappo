@@ -7033,6 +7033,87 @@ def test_target_speed_launch_compensation_is_low_speed_floor_only():
     assert torch.all(braking["launch_compensation_active"] == 0.0)
 
 
+def test_target_speed_control_diagnostics_capped():
+    route_control = importlib.import_module("cleanrl_mappo.core.route_control")
+    specs = [
+        SimpleNamespace(
+            a_max=5.088,
+            brake_max=6.0,
+            speed_gain=1.0,
+            launch_throttle_min=0.0,
+        ),
+        SimpleNamespace(
+            a_max=5.660,
+            brake_max=6.0,
+            speed_gain=1.0,
+            launch_throttle_min=0.0,
+        ),
+    ]
+    config = SimpleNamespace(
+        agent_specs=lambda: specs,
+        target_speed_max_accel_mps2=2.5,
+        target_speed_launch_compensation_enabled=False,
+    )
+
+    diagnostics = route_control.target_speed_control_diagnostics(
+        config,
+        torch.tensor([[3.0, 3.0]], dtype=torch.float32),
+        torch.tensor([[100.0, 100.0]], dtype=torch.float32),
+    )
+
+    assert torch.all(diagnostics["acceleration_command_mps2"] <= 2.5)
+    assert diagnostics["effective_positive_accel_limit_mps2"][0].tolist() == pytest.approx(
+        [2.5, 2.5]
+    )
+    assert diagnostics["configured_positive_accel_cap_mps2"][0].tolist() == pytest.approx(
+        [2.5, 2.5]
+    )
+    assert diagnostics["raw_forward"][0].tolist() == pytest.approx(
+        [2.5 / 5.088, 2.5 / 5.660]
+    )
+
+
+def test_target_speed_control_diagnostics_uncapped():
+    route_control = importlib.import_module("cleanrl_mappo.core.route_control")
+    specs = [
+        SimpleNamespace(
+            a_max=5.088,
+            brake_max=6.0,
+            speed_gain=1.0,
+            launch_throttle_min=0.0,
+        ),
+        SimpleNamespace(
+            a_max=5.660,
+            brake_max=6.0,
+            speed_gain=1.0,
+            launch_throttle_min=0.0,
+        ),
+    ]
+    config = SimpleNamespace(
+        agent_specs=lambda: specs,
+        target_speed_max_accel_mps2=None,
+        target_speed_launch_compensation_enabled=False,
+    )
+
+    diagnostics = route_control.target_speed_control_diagnostics(
+        config,
+        torch.tensor([[3.0, 3.0]], dtype=torch.float32),
+        torch.tensor([[100.0, 100.0]], dtype=torch.float32),
+    )
+
+    expected_a_max = torch.tensor([[5.088, 5.660]], dtype=torch.float32)
+    assert torch.allclose(
+        diagnostics["effective_positive_accel_limit_mps2"], expected_a_max
+    )
+    assert torch.allclose(
+        diagnostics["acceleration_command_mps2"], expected_a_max
+    )
+    assert torch.allclose(
+        diagnostics["raw_forward"], torch.ones((1, 2), dtype=torch.float32)
+    )
+    assert torch.isnan(diagnostics["configured_positive_accel_cap_mps2"]).all()
+
+
 def test_router_aware_joint_logprob_and_candidate_backend_gather():
     train_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.train_routeaware")
     center_logprob = torch.tensor([[-1.0, -2.0]])
@@ -8541,6 +8622,22 @@ def test_evaluate_routeaware_wrapper_diagnostic_conditions(monkeypatch):
     argv = evaluate_wrapper.build_script_argv(["evaluate_mappo_routeaware.py"])
     assert "--target-speed-launch-compensation" in argv
     assert "--no-target-speed-launch-compensation" not in argv
+
+
+def test_unknown_script_diagnostic_condition_fails_fast(monkeypatch):
+    evaluate_wrapper = importlib.import_module("scripts.evaluate_mappo_routeaware")
+    requested_key = "unknown_diagnostic_condition"
+    monkeypatch.setattr(
+        evaluate_wrapper, "SCRIPT_DIAGNOSTIC_CONDITION_KEY", requested_key
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+        evaluate_wrapper.build_script_argv(["evaluate_mappo_routeaware.py"])
+
+    message = str(exc_info.value)
+    assert requested_key in message
+    assert "available diagnostic keys" in message
+    assert "unseen_v3_role_capped" in message
 
 
 def test_target_speed_launch_compensation_changes_evaluation_signature():
