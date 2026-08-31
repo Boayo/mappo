@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import pickle
 import random
 import sys
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -88,6 +89,56 @@ ROLE_WINDOW_SECONDS = 2.5
 HEAVY_VEHICLE_TYPES = frozenset({'carlacola', 'firetruck'})
 
 
+def parse_evaluation_agent_blueprint(value: str) -> Tuple[str, str]:
+    raw = str(value).strip()
+    if '=' not in raw:
+        raise argparse.ArgumentTypeError(
+            "expected AGENT=BLUEPRINT, for example "
+            "car2=vehicle.volkswagen.t2"
+        )
+    agent_id, blueprint = (part.strip() for part in raw.split('=', 1))
+    if not agent_id or not blueprint:
+        raise argparse.ArgumentTypeError(
+            "evaluation agent and blueprint must both be non-empty"
+        )
+    return agent_id, blueprint
+
+
+def normalize_evaluation_agent_blueprints(
+    values: Optional[Sequence[Tuple[str, str]]],
+) -> Dict[str, str]:
+    resolved: Dict[str, str] = {}
+    for agent_id, blueprint in values or ():
+        agent_key = str(agent_id).strip()
+        blueprint_value = str(blueprint).strip()
+        if not agent_key or not blueprint_value:
+            raise ValueError('evaluation agent and blueprint must both be non-empty')
+        if agent_key in resolved:
+            raise ValueError(
+                "duplicate --evaluation-agent-blueprint for agent {!r}".format(
+                    agent_key
+                )
+            )
+        resolved[agent_key] = blueprint_value
+    return resolved
+
+
+def evaluation_vehicle_condition_slug(
+    blueprints_by_agent: Mapping[str, str],
+) -> str:
+    def _slug(value: str) -> str:
+        normalized = ''.join(
+            character.lower() if character.isalnum() else '_'
+            for character in str(value)
+        )
+        return '_'.join(part for part in normalized.split('_') if part)
+
+    return '_'.join(
+        '{}-{}'.format(_slug(agent_id), _slug(blueprint).replace('vehicle_', '', 1))
+        for agent_id, blueprint in sorted(blueprints_by_agent.items())
+    )
+
+
 def _resolve_latest_checkpoint() -> str:
     return resolve_latest_nonempty_checkpoint('cleanrl_mappo')
 
@@ -128,6 +179,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--vehicle-dynamics-source', type=str, choices=SUPPORTED_VEHICLE_DYNAMICS_SOURCES, default=None)
     parser.add_argument('--vehicle-dynamics-manifest', type=str, default=None)
     parser.add_argument('--evaluation-vehicle-blueprint', type=str, default=None)
+    parser.add_argument(
+        '--evaluation-agent-blueprint',
+        action='append',
+        type=parse_evaluation_agent_blueprint,
+        default=None,
+        metavar='AGENT=BLUEPRINT',
+        help=(
+            'evaluation-only per-agent CARLA blueprint override; repeat once per '
+            'controlled NPC'
+        ),
+    )
     parser.add_argument('--eval-start-jitter-enabled', dest='eval_start_jitter_enabled', action='store_true')
     parser.add_argument('--no-eval-start-jitter-enabled', dest='eval_start_jitter_enabled', action='store_false')
     parser.set_defaults(eval_start_jitter_enabled=False)
@@ -292,9 +354,150 @@ def _stack_planner_refs(source: Dict[str, Dict[str, Any]], controlled_agents: Se
     return planner_ref_dicts_to_tensor([source], controlled_agents, device)
 
 
-def _default_output_dir(checkpoint_path: str) -> Path:
+def _default_output_dir(
+    checkpoint_path: str,
+    evaluation_vehicle_blueprints: Optional[Mapping[str, str]] = None,
+) -> Path:
     checkpoint = Path(checkpoint_path).resolve()
-    return checkpoint.parent.parent / 'evaluation'
+    root = checkpoint.parent.parent / 'evaluation'
+    mapping = dict(evaluation_vehicle_blueprints or {})
+    if not mapping:
+        return root
+    return root / '{}_{}'.format(
+        checkpoint.stem,
+        evaluation_vehicle_condition_slug(mapping),
+    )
+
+
+def _sha256_file(path: str | Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).expanduser().resolve().open('rb') as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _require_vehicle_manifest_coverage(
+    manifest_path: Optional[str],
+    blueprints_by_agent: Mapping[str, str],
+    *,
+    label: str,
+) -> str:
+    if not manifest_path:
+        raise ValueError(
+            '{} must be configured for per-agent vehicle evaluation'.format(label)
+        )
+    resolved_path = Path(manifest_path).expanduser().resolve()
+    if not resolved_path.is_file():
+        raise FileNotFoundError('{} does not exist: {}'.format(label, resolved_path))
+    payload = json.loads(resolved_path.read_text(encoding='utf-8'))
+    vehicles = payload.get('vehicles')
+    if not isinstance(vehicles, dict):
+        raise ValueError('{} must contain a top-level vehicles mapping'.format(label))
+    missing = {
+        agent_id: blueprint
+        for agent_id, blueprint in blueprints_by_agent.items()
+        if blueprint not in vehicles
+    }
+    if missing:
+        detail = ', '.join(
+            '{}={}'.format(agent_id, blueprint)
+            for agent_id, blueprint in sorted(missing.items())
+        )
+        raise ValueError(
+            '{} does not contain the requested evaluation vehicles: {}. '
+            'Blueprint-level dynamics fallback is forbidden for this evaluation.'.format(
+                label,
+                detail,
+            )
+        )
+    return _sha256_file(resolved_path)
+
+
+def _resolve_evaluation_vehicle_blueprints(
+    config: MAPPOConfig,
+    evaluation_vehicle_blueprint: Optional[str],
+    evaluation_agent_blueprints: Optional[Sequence[Tuple[str, str]]],
+) -> Dict[str, str]:
+    per_agent = normalize_evaluation_agent_blueprints(evaluation_agent_blueprints)
+    if evaluation_vehicle_blueprint is not None and per_agent:
+        raise ValueError(
+            '--evaluation-vehicle-blueprint and --evaluation-agent-blueprint '
+            'cannot be used together'
+        )
+    if evaluation_vehicle_blueprint is not None:
+        blueprint = str(evaluation_vehicle_blueprint).strip()
+        if not blueprint:
+            raise ValueError('--evaluation-vehicle-blueprint cannot be empty')
+        per_agent = {
+            str(agent_id): blueprint for agent_id in config.controlled_agents
+        }
+    if not per_agent:
+        return {}
+    if config.ego_agent_id in per_agent:
+        raise ValueError(
+            'evaluation vehicle overrides cannot target ego agent {!r}'.format(
+                config.ego_agent_id
+            )
+        )
+    controlled = {str(agent_id) for agent_id in config.controlled_agents}
+    unknown = sorted(set(per_agent) - controlled)
+    if unknown:
+        raise ValueError(
+            'evaluation vehicle overrides contain unknown or uncontrolled agents: '
+            + ', '.join(unknown)
+        )
+    return per_agent
+
+
+def _active_vehicle_blueprints(
+    env: Any,
+    agent_ids: Sequence[str],
+) -> Dict[str, str]:
+    raw_env = getattr(env, 'env', None)
+    actor_maps = []
+    raw_actor_configs = getattr(raw_env, '_actor_configs', None)
+    if isinstance(raw_actor_configs, dict):
+        actor_maps.append(raw_actor_configs)
+    configs = getattr(raw_env, 'configs', None)
+    if isinstance(configs, dict) and isinstance(configs.get('actors'), dict):
+        actor_maps.append(configs['actors'])
+    resolved: Dict[str, str] = {}
+    for agent_id in agent_ids:
+        for actor_map in actor_maps:
+            actor_config = actor_map.get(agent_id)
+            if not isinstance(actor_config, dict):
+                continue
+            blueprint = actor_config.get('active_vehicle_blueprint') or actor_config.get(
+                'vehicle_blueprint'
+            )
+            if blueprint:
+                resolved[str(agent_id)] = str(blueprint)
+                break
+    return resolved
+
+
+def _serialize_evaluation_agent_specs(config: MAPPOConfig) -> Dict[str, Dict[str, Any]]:
+    return {
+        spec.agent_id: {
+            'blueprint': spec.blueprint,
+            'vehicle_type': spec.vehicle_type,
+            'vehicle_family': spec.vehicle_family,
+            'dynamics_vector': [float(value) for value in spec.dynamics_vector],
+            'wheelbase': float(spec.wheelbase),
+            'delta_max': float(spec.delta_max),
+            'a_max': float(spec.a_max),
+            'brake_max': float(spec.brake_max),
+            'speed_max': float(spec.speed_max),
+            'speed_gain': float(spec.speed_gain),
+            'target_gain': float(spec.target_gain),
+            'launch_throttle_min': float(spec.launch_throttle_min),
+            'lookahead_base': float(spec.lookahead_base),
+            'lookahead_gain': float(spec.lookahead_gain),
+        }
+        for spec in config.agent_specs()
+        if spec.agent_id in config.controlled_agents
+    }
 
 
 def _write_eval_run_config(path: Path, payload: Dict[str, Any]) -> None:
@@ -327,6 +530,9 @@ def _evaluation_state_signature(
     jitter_config: Dict[str, Any],
     force_eval_tesla_target_speed_mps: Optional[float] = None,
     force_eval_center_candidate: bool = False,
+    evaluation_vehicle_blueprints: Optional[Mapping[str, str]] = None,
+    vehicle_dynamics_manifest_sha256: Optional[str] = None,
+    critic_dynamics_manifest_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
     return {
         'checkpoint': str(Path(checkpoint_path).expanduser()),
@@ -340,6 +546,11 @@ def _evaluation_state_signature(
             else float(force_eval_tesla_target_speed_mps)
         ),
         'force_eval_center_candidate': bool(force_eval_center_candidate),
+        'evaluation_vehicle_blueprints': dict(
+            sorted((evaluation_vehicle_blueprints or {}).items())
+        ),
+        'vehicle_dynamics_manifest_sha256': vehicle_dynamics_manifest_sha256,
+        'critic_dynamics_manifest_sha256': critic_dynamics_manifest_sha256,
     }
 
 
@@ -768,6 +979,52 @@ def _force_eval_tesla_target_speed(
     return overridden
 
 
+def _selected_target_speeds_for_diagnostics(
+    config: MAPPOConfig,
+    candidate_batch: Any,
+    execution_routing: Any,
+    selected_backend_actions: torch.Tensor,
+) -> Optional[torch.Tensor]:
+    """Return the target speeds represented by the executed route candidates."""
+    if config.route_control_mode != 'target_speed_route':
+        return None
+
+    candidate_target_speeds = getattr(
+        candidate_batch,
+        'candidate_target_speeds',
+        None,
+    )
+    if candidate_target_speeds is not None:
+        selected_indices = execution_routing.selected_candidate_idx.to(
+            device=candidate_target_speeds.device,
+            dtype=torch.long,
+        )
+        return torch.gather(
+            candidate_target_speeds,
+            dim=2,
+            index=selected_indices.unsqueeze(-1),
+        ).squeeze(-1)
+
+    speed_actions = torch.clamp(
+        selected_backend_actions[..., 0],
+        min=-1.0,
+        max=1.0,
+    )
+    max_overrides = config.target_speed_max_overrides()
+    target_mins = torch.full_like(speed_actions, float(config.target_speed_min_mps))
+    target_maxes = torch.tensor(
+        [
+            float(max_overrides.get(spec.vehicle_type, spec.speed_max))
+            for spec in config.agent_specs()
+        ],
+        dtype=speed_actions.dtype,
+        device=speed_actions.device,
+    ).view(1, -1).expand_as(speed_actions)
+    return target_mins + 0.5 * (speed_actions + 1.0) * (
+        target_maxes - target_mins
+    )
+
+
 def evaluate(
     checkpoint_path: Optional[str],
     episodes: int,
@@ -798,6 +1055,7 @@ def evaluate(
     vehicle_dynamics_source: Optional[str] = None,
     vehicle_dynamics_manifest: Optional[str] = None,
     evaluation_vehicle_blueprint: Optional[str] = None,
+    evaluation_agent_blueprints: Optional[Sequence[Tuple[str, str]]] = None,
     eval_start_jitter_enabled: bool = False,
     eval_start_jitter_longitudinal_m: float = 0.0,
     eval_start_jitter_lateral_m: float = 0.0,
@@ -822,7 +1080,22 @@ def evaluate(
 ) -> None:
     resolved_checkpoint = checkpoint_path or _resolve_latest_checkpoint()
     device = select_device(device_arg)
-    output_root = Path(output_dir) if output_dir else _default_output_dir(resolved_checkpoint)
+    requested_per_agent_blueprints = normalize_evaluation_agent_blueprints(
+        evaluation_agent_blueprints
+    )
+    if evaluation_vehicle_blueprint is not None and requested_per_agent_blueprints:
+        raise ValueError(
+            '--evaluation-vehicle-blueprint and --evaluation-agent-blueprint '
+            'cannot be used together'
+        )
+    output_condition = dict(requested_per_agent_blueprints)
+    if evaluation_vehicle_blueprint is not None:
+        output_condition = {'all': str(evaluation_vehicle_blueprint).strip()}
+    output_root = (
+        Path(output_dir)
+        if output_dir
+        else _default_output_dir(resolved_checkpoint, output_condition)
+    )
     output_root.mkdir(parents=True, exist_ok=True)
     episode_csv = output_root / 'eval_episode_metrics.csv'
     summary_csv = output_root / 'eval_summary.csv'
@@ -847,6 +1120,7 @@ def evaluate(
             'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
             'force_eval_center_candidate': bool(force_eval_center_candidate),
             'terminate_on_collision_to_ego': bool(terminate_on_collision_to_ego),
+            'requested_vehicle_blueprints': dict(sorted(output_condition.items())),
             'status': 'running',
         },
     )
@@ -909,9 +1183,46 @@ def evaluate(
         bootstrap_config.vehicle_dynamics_source = vehicle_dynamics_source
     if vehicle_dynamics_manifest is not None:
         bootstrap_config.vehicle_dynamics_manifest = vehicle_dynamics_manifest
-    if evaluation_vehicle_blueprint is not None:
-        bootstrap_config.training_vehicle_blueprints = [str(evaluation_vehicle_blueprint)]
+    evaluation_vehicle_blueprints = _resolve_evaluation_vehicle_blueprints(
+        bootstrap_config,
+        evaluation_vehicle_blueprint,
+        evaluation_agent_blueprints,
+    )
+    vehicle_dynamics_manifest_sha256: Optional[str] = None
+    critic_dynamics_manifest_sha256: Optional[str] = None
+    effective_critic_dynamics_manifest = (
+        bootstrap_config.critic_dynamics_manifest
+        or bootstrap_config.vehicle_dynamics_manifest
+    )
+    if evaluation_vehicle_blueprints:
+        if bootstrap_config.vehicle_dynamics_source != 'carla_calibrated':
+            raise ValueError(
+                'per-agent vehicle evaluation requires '
+                "vehicle_dynamics_source='carla_calibrated'; got {!r}".format(
+                    bootstrap_config.vehicle_dynamics_source
+                )
+            )
+        vehicle_dynamics_manifest_sha256 = _require_vehicle_manifest_coverage(
+            bootstrap_config.vehicle_dynamics_manifest,
+            evaluation_vehicle_blueprints,
+            label='online vehicle dynamics manifest',
+        )
+        if bootstrap_config.offline_critic_mode == 'shared_ppo':
+            critic_dynamics_manifest_sha256 = _require_vehicle_manifest_coverage(
+                effective_critic_dynamics_manifest,
+                evaluation_vehicle_blueprints,
+                label='shared critic dynamics manifest',
+            )
+        # The per-agent mapping is evaluation-only and deliberately stays out of
+        # MAPPOConfig/checkpoint serialization.  Clear episode-level training
+        # pools so unlisted agents retain their scenario blueprint.
+        bootstrap_config.training_vehicle_blueprints = []
         bootstrap_config.held_out_vehicle_blueprints = []
+        setattr(
+            bootstrap_config,
+            '_evaluation_vehicle_blueprints_by_agent',
+            dict(evaluation_vehicle_blueprints),
+        )
     bootstrap_config.__post_init__()
     print(
         'effective checkpoint config: env_id={} frame_stack={} image_encoder_variant={} '
@@ -939,6 +1250,17 @@ def evaluate(
             bool(resume_evaluation),
         )
     )
+    if evaluation_vehicle_blueprints:
+        print(
+            'evaluation vehicle overrides: {}'.format(
+                ', '.join(
+                    '{}={}'.format(agent_id, blueprint)
+                    for agent_id, blueprint in sorted(
+                        evaluation_vehicle_blueprints.items()
+                    )
+                )
+            )
+        )
     if force_eval_tesla_target_speed_mps is not None:
         print(
             'evaluation-only Tesla target-speed override: {:.3f} m/s '
@@ -963,6 +1285,9 @@ def evaluate(
         jitter_config,
         force_eval_tesla_target_speed_mps,
         force_eval_center_candidate,
+        evaluation_vehicle_blueprints,
+        vehicle_dynamics_manifest_sha256,
+        critic_dynamics_manifest_sha256,
     )
     recovery_state: Optional[Dict[str, Any]] = None
     if resume_evaluation and evaluation_state_path.is_file():
@@ -1005,6 +1330,13 @@ def evaluate(
             'force_eval_center_candidate': bool(force_eval_center_candidate),
             'terminate_on_collision_to_ego': bool(terminate_on_collision_to_ego),
             'resume_evaluation': bool(resume_evaluation),
+            'requested_vehicle_blueprints': dict(
+                sorted(evaluation_vehicle_blueprints.items())
+            ),
+            'vehicle_dynamics_manifest': bootstrap_config.vehicle_dynamics_manifest,
+            'vehicle_dynamics_manifest_sha256': vehicle_dynamics_manifest_sha256,
+            'critic_dynamics_manifest': effective_critic_dynamics_manifest,
+            'critic_dynamics_manifest_sha256': critic_dynamics_manifest_sha256,
             'status': 'running',
         },
     )
@@ -1025,6 +1357,54 @@ def evaluate(
         if _uses_backend_route_follower(bootstrap_config):
             env.apply_route_control_mode_override()
         initial_obs_dict, initial_meta = env.reset()
+        actual_vehicle_blueprints = _active_vehicle_blueprints(
+            env,
+            bootstrap_config.controlled_agents,
+        )
+        mismatched_vehicle_blueprints = {
+            agent_id: {
+                'requested': requested_blueprint,
+                'actual': actual_vehicle_blueprints.get(agent_id),
+            }
+            for agent_id, requested_blueprint in evaluation_vehicle_blueprints.items()
+            if actual_vehicle_blueprints.get(agent_id) != requested_blueprint
+        }
+        if mismatched_vehicle_blueprints:
+            raise RuntimeError(
+                'CARLA spawned vehicle blueprints do not match the evaluation '
+                'request: {}'.format(mismatched_vehicle_blueprints)
+            )
+        resolved_evaluation_agent_specs = _serialize_evaluation_agent_specs(
+            bootstrap_config
+        )
+        _write_eval_run_config(
+            output_root / 'eval_run_config.json',
+            {
+                'checkpoint': resolved_checkpoint,
+                'output_dir': str(output_root),
+                'episodes': int(episodes),
+                'episodes_completed': completed_episodes,
+                'mode': 'greedy' if greedy else 'stochastic',
+                'device': str(device),
+                'eval_start_jitter': dict(jitter_config),
+                'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
+                'force_eval_center_candidate': bool(force_eval_center_candidate),
+                'terminate_on_collision_to_ego': bool(terminate_on_collision_to_ego),
+                'resume_evaluation': bool(resume_evaluation),
+                'requested_vehicle_blueprints': dict(
+                    sorted(evaluation_vehicle_blueprints.items())
+                ),
+                'actual_vehicle_blueprints': dict(
+                    sorted(actual_vehicle_blueprints.items())
+                ),
+                'resolved_agent_specs': resolved_evaluation_agent_specs,
+                'vehicle_dynamics_manifest': bootstrap_config.vehicle_dynamics_manifest,
+                'vehicle_dynamics_manifest_sha256': vehicle_dynamics_manifest_sha256,
+                'critic_dynamics_manifest': effective_critic_dynamics_manifest,
+                'critic_dynamics_manifest_sha256': critic_dynamics_manifest_sha256,
+                'status': 'running',
+            },
+        )
         jitter_getter = getattr(raw_env, 'eval_start_jitter_config', None)
         if callable(jitter_getter):
             runtime_jitter_config = jitter_getter()
@@ -1189,6 +1569,13 @@ def evaluate(
                 'collision_any': [],
                 'goal': [],
                 'mean_speed': [],
+                'actor_speed_action': [],
+                'selected_speed_action': [],
+                'selected_target_speed_mps': [],
+                'policy_input_speed_mps': [],
+                'commanded_forward': [],
+                'applied_throttle': [],
+                'applied_brake': [],
                 'mean_distance_to_ego': [],
                 'steps_to_first_collision': [],
                 'steps_to_first_collision_all': [],
@@ -1263,6 +1650,13 @@ def evaluate(
             selected_candidate_feasible_trace = {agent_id: [] for agent_id in config.controlled_agents}
             router_center_disagreement_trace = {agent_id: [] for agent_id in config.controlled_agents}
             speed_trace = {agent_id: [] for agent_id in config.controlled_agents}
+            actor_speed_action_trace = {agent_id: [] for agent_id in config.controlled_agents}
+            selected_speed_action_trace = {agent_id: [] for agent_id in config.controlled_agents}
+            selected_target_speed_trace = {agent_id: [] for agent_id in config.controlled_agents}
+            policy_input_speed_trace = {agent_id: [] for agent_id in config.controlled_agents}
+            commanded_forward_trace = {agent_id: [] for agent_id in config.controlled_agents}
+            applied_throttle_trace = {agent_id: [] for agent_id in config.controlled_agents}
+            applied_brake_trace = {agent_id: [] for agent_id in config.controlled_agents}
             distance_trace = {agent_id: [] for agent_id in config.controlled_agents}
             position_trace = {agent_id: [] for agent_id in config.controlled_agents}
             lateral_distance_trace: Dict[str, List[float]] = {actor_id: [] for actor_id in metric_actor_ids}
@@ -1365,6 +1759,30 @@ def evaluate(
                         controls,
                         force_eval_tesla_target_speed_mps,
                     )
+                    selected_target_speeds = _selected_target_speeds_for_diagnostics(
+                        config,
+                        candidate_batch,
+                        execution_routing,
+                        control_selection.selected_backend_actions,
+                    )
+                step_control_diagnostics = {
+                    agent_id: {
+                        'actor_speed_action': float(actions[0, index, 0].item()),
+                        'selected_speed_action': float(
+                            control_selection.selected_backend_actions[0, index, 0].item()
+                        ),
+                        'selected_target_speed_mps': (
+                            None
+                            if selected_target_speeds is None
+                            else float(selected_target_speeds[0, index].item())
+                        ),
+                        'policy_input_speed_mps': float(
+                            state_tensor[0, index, 3].item()
+                        ),
+                        'commanded_forward': float(controls[0, index, 0].item()),
+                    }
+                    for index, agent_id in enumerate(config.controlled_agents)
+                }
                 action_dict = {agent_id: controls[0, index].detach().cpu().numpy().astype(np.float32) for index, agent_id in enumerate(config.controlled_agents)}
                 obs_dict, reward_dict, terminated_dict, truncated_dict, info_dict, extras = env.step(action_dict)
                 meta = {
@@ -1446,6 +1864,32 @@ def evaluate(
                         total_rewards[agent_id] += float(reward_dict.get(agent_id, 0.0))
                         actor_total_rewards[agent_id] += float(reward_dict.get(agent_id, 0.0))
                         speed_trace[agent_id].append(float(info.get('forward_speed', 0.0)))
+                        diagnostics = step_control_diagnostics[agent_id]
+                        actor_speed_action_trace[agent_id].append(
+                            diagnostics['actor_speed_action']
+                        )
+                        selected_speed_action_trace[agent_id].append(
+                            diagnostics['selected_speed_action']
+                        )
+                        if diagnostics['selected_target_speed_mps'] is not None:
+                            selected_target_speed_trace[agent_id].append(
+                                diagnostics['selected_target_speed_mps']
+                            )
+                        policy_input_speed_trace[agent_id].append(
+                            diagnostics['policy_input_speed_mps']
+                        )
+                        commanded_forward_trace[agent_id].append(
+                            diagnostics['commanded_forward']
+                        )
+                        applied_control = info.get('applied_control')
+                        if not isinstance(applied_control, dict):
+                            applied_control = info.get('autocontrol', {})
+                        applied_throttle_trace[agent_id].append(
+                            max(_as_float(applied_control.get('throttle', 0.0)), 0.0)
+                        )
+                        applied_brake_trace[agent_id].append(
+                            max(_as_float(applied_control.get('brake', 0.0)), 0.0)
+                        )
                         distance_trace[agent_id].append(float(info.get('distance_to_ego', 0.0)))
                         position_trace[agent_id].append((float(info.get('x', 0.0)), float(info.get('y', 0.0))))
                         # These CARLA sensor values are cumulative episode
@@ -1783,14 +2227,37 @@ def evaluate(
                 'signal_initial_pattern_shift': int(episode_scenario_instance.get('signal_initial_pattern_shift', 0)),
             }
             for agent_id in config.controlled_agents:
-                vehicle_type = spec_lookup[agent_id].vehicle_type
+                agent_spec = spec_lookup[agent_id]
+                vehicle_type = agent_spec.vehicle_type
                 row[f'{agent_id}_vehicle_type'] = vehicle_type
+                row[f'{agent_id}_blueprint'] = agent_spec.blueprint
                 row[f'{agent_id}_reward'] = total_rewards[agent_id]
                 row[f'{agent_id}_active_steps'] = active_steps[agent_id]
                 row[f'{agent_id}_collision_to_ego'] = collision_to_ego_flag[agent_id]
                 row[f'{agent_id}_collision_any'] = collision_any_flag[agent_id]
                 row[f'{agent_id}_goal'] = goal_flag[agent_id]
                 row[f'{agent_id}_mean_speed'] = mean(speed_trace[agent_id])
+                row[f'{agent_id}_mean_actor_speed_action'] = mean(
+                    actor_speed_action_trace[agent_id]
+                )
+                row[f'{agent_id}_mean_selected_speed_action'] = mean(
+                    selected_speed_action_trace[agent_id]
+                )
+                row[f'{agent_id}_mean_selected_target_speed_mps'] = mean(
+                    selected_target_speed_trace[agent_id]
+                )
+                row[f'{agent_id}_mean_policy_input_speed_mps'] = mean(
+                    policy_input_speed_trace[agent_id]
+                )
+                row[f'{agent_id}_mean_commanded_forward'] = mean(
+                    commanded_forward_trace[agent_id]
+                )
+                row[f'{agent_id}_mean_applied_throttle'] = mean(
+                    applied_throttle_trace[agent_id]
+                )
+                row[f'{agent_id}_mean_applied_brake'] = mean(
+                    applied_brake_trace[agent_id]
+                )
                 row[f'{agent_id}_mean_distance_to_ego'] = mean(distance_trace[agent_id])
                 row[f'{agent_id}_mean_route_score'] = mean(route_score_trace[agent_id])
                 row[f'{agent_id}_mean_risk_route_score'] = mean(risk_route_score_trace[agent_id])
@@ -1831,6 +2298,27 @@ def evaluate(
                 agent_stats[agent_id]['collision_any'].append(collision_any_flag[agent_id])
                 agent_stats[agent_id]['goal'].append(goal_flag[agent_id])
                 agent_stats[agent_id]['mean_speed'].append(mean(speed_trace[agent_id]))
+                agent_stats[agent_id].setdefault('actor_speed_action', []).append(
+                    mean(actor_speed_action_trace[agent_id])
+                )
+                agent_stats[agent_id].setdefault('selected_speed_action', []).append(
+                    mean(selected_speed_action_trace[agent_id])
+                )
+                agent_stats[agent_id].setdefault('selected_target_speed_mps', []).append(
+                    mean(selected_target_speed_trace[agent_id])
+                )
+                agent_stats[agent_id].setdefault('policy_input_speed_mps', []).append(
+                    mean(policy_input_speed_trace[agent_id])
+                )
+                agent_stats[agent_id].setdefault('commanded_forward', []).append(
+                    mean(commanded_forward_trace[agent_id])
+                )
+                agent_stats[agent_id].setdefault('applied_throttle', []).append(
+                    mean(applied_throttle_trace[agent_id])
+                )
+                agent_stats[agent_id].setdefault('applied_brake', []).append(
+                    mean(applied_brake_trace[agent_id])
+                )
                 agent_stats[agent_id]['mean_distance_to_ego'].append(mean(distance_trace[agent_id]))
                 agent_stats[agent_id]['route_score'].append(mean(route_score_trace[agent_id]))
                 agent_stats[agent_id].setdefault('risk_route_score', []).append(mean(risk_route_score_trace[agent_id]))
@@ -1938,6 +2426,10 @@ def evaluate(
             for actor_id in metric_actor_ids:
                 for metric_name, metric_value in actor_episode_metrics[actor_id].items():
                     paper_rows[-1][f'{actor_id}_{metric_name}'] = metric_value
+                if actor_id in spec_lookup:
+                    paper_rows[-1][f'{actor_id}_blueprint'] = spec_lookup[
+                        actor_id
+                    ].blueprint
             print(f'episode={episode} row={row}')
             _write_evaluation_state(
                 evaluation_state_path,
@@ -1970,6 +2462,17 @@ def evaluate(
                     'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
                     'force_eval_center_candidate': bool(force_eval_center_candidate),
                     'terminate_on_collision_to_ego': bool(terminate_on_collision_to_ego),
+                    'requested_vehicle_blueprints': dict(
+                        sorted(evaluation_vehicle_blueprints.items())
+                    ),
+                    'actual_vehicle_blueprints': dict(
+                        sorted(actual_vehicle_blueprints.items())
+                    ),
+                    'resolved_agent_specs': resolved_evaluation_agent_specs,
+                    'vehicle_dynamics_manifest': bootstrap_config.vehicle_dynamics_manifest,
+                    'vehicle_dynamics_manifest_sha256': vehicle_dynamics_manifest_sha256,
+                    'critic_dynamics_manifest': effective_critic_dynamics_manifest,
+                    'critic_dynamics_manifest_sha256': critic_dynamics_manifest_sha256,
                     'status': 'running',
                 },
             )
@@ -2191,8 +2694,10 @@ def evaluate(
             'ego_low_speed_threshold': EGO_LOW_SPEED_THRESHOLD,
         }
         for agent_id in config.controlled_agents:
-            vehicle_type = spec_lookup[agent_id].vehicle_type
+            agent_spec = spec_lookup[agent_id]
+            vehicle_type = agent_spec.vehicle_type
             summary[f'{agent_id}_vehicle_type'] = vehicle_type
+            summary[f'{agent_id}_blueprint'] = agent_spec.blueprint
             summary[f'{agent_id}_mean_reward'] = mean(agent_stats[agent_id]['reward'])
             summary[f'{agent_id}_std_reward'] = std(agent_stats[agent_id]['reward'])
             summary[f'{agent_id}_collision_to_ego_rate'] = mean(agent_stats[agent_id]['collision_to_ego'])
@@ -2200,6 +2705,27 @@ def evaluate(
             summary[f'{agent_id}_goal_rate'] = mean(agent_stats[agent_id]['goal'])
             summary[f'{agent_id}_mean_speed'] = mean(agent_stats[agent_id]['mean_speed'])
             summary[f'{agent_id}_std_speed'] = std(agent_stats[agent_id]['mean_speed'])
+            summary[f'{agent_id}_mean_actor_speed_action'] = mean(
+                agent_stats[agent_id].get('actor_speed_action', [])
+            )
+            summary[f'{agent_id}_mean_selected_speed_action'] = mean(
+                agent_stats[agent_id].get('selected_speed_action', [])
+            )
+            summary[f'{agent_id}_mean_selected_target_speed_mps'] = mean(
+                agent_stats[agent_id].get('selected_target_speed_mps', [])
+            )
+            summary[f'{agent_id}_mean_policy_input_speed_mps'] = mean(
+                agent_stats[agent_id].get('policy_input_speed_mps', [])
+            )
+            summary[f'{agent_id}_mean_commanded_forward'] = mean(
+                agent_stats[agent_id].get('commanded_forward', [])
+            )
+            summary[f'{agent_id}_mean_applied_throttle'] = mean(
+                agent_stats[agent_id].get('applied_throttle', [])
+            )
+            summary[f'{agent_id}_mean_applied_brake'] = mean(
+                agent_stats[agent_id].get('applied_brake', [])
+            )
             summary[f'{agent_id}_mean_distance_to_ego'] = mean(agent_stats[agent_id]['mean_distance_to_ego'])
             summary[f'{agent_id}_std_distance_to_ego'] = std(agent_stats[agent_id]['mean_distance_to_ego'])
             summary[f'{agent_id}_mean_route_score'] = mean(agent_stats[agent_id]['route_score'])
@@ -2325,6 +2851,10 @@ def evaluate(
                 _as_float(row.get(f'{actor_id}_lde_rmse_m', 0.0))
                 for row in paper_rows
             )
+            if actor_id in spec_lookup:
+                paper_summary[f'{actor_id}_blueprint'] = spec_lookup[
+                    actor_id
+                ].blueprint
         write_summary_csv(paper_summary_csv, paper_summary)
         _write_eval_run_config(
             output_root / 'eval_run_config.json',
@@ -2338,6 +2868,17 @@ def evaluate(
                 'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
                 'force_eval_center_candidate': bool(force_eval_center_candidate),
                 'terminate_on_collision_to_ego': bool(terminate_on_collision_to_ego),
+                'requested_vehicle_blueprints': dict(
+                    sorted(evaluation_vehicle_blueprints.items())
+                ),
+                'actual_vehicle_blueprints': dict(
+                    sorted(actual_vehicle_blueprints.items())
+                ),
+                'resolved_agent_specs': resolved_evaluation_agent_specs,
+                'vehicle_dynamics_manifest': bootstrap_config.vehicle_dynamics_manifest,
+                'vehicle_dynamics_manifest_sha256': vehicle_dynamics_manifest_sha256,
+                'critic_dynamics_manifest': effective_critic_dynamics_manifest,
+                'critic_dynamics_manifest_sha256': critic_dynamics_manifest_sha256,
                 'bootstrap_seed': int(bootstrap_seed),
                 'bootstrap_resamples': int(bootstrap_resamples),
                 'collision_grid': {
@@ -2398,6 +2939,7 @@ def main() -> None:
         args.vehicle_dynamics_source,
         args.vehicle_dynamics_manifest,
         args.evaluation_vehicle_blueprint,
+        args.evaluation_agent_blueprint,
         args.eval_start_jitter_enabled,
         args.eval_start_jitter_longitudinal_m,
         args.eval_start_jitter_lateral_m,

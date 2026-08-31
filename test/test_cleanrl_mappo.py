@@ -7088,6 +7088,31 @@ def test_target_speed_route_only_uses_selected_candidate_target_speed_for_forwar
     )
 
 
+def test_evaluate_diagnostics_gathers_executed_candidate_target_speeds():
+    eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
+    config = MAPPOConfig(route_control_mode="target_speed_route")
+    candidate_batch = SimpleNamespace(
+        candidate_target_speeds=torch.tensor(
+            [[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]],
+            dtype=torch.float32,
+        )
+    )
+    execution_routing = SimpleNamespace(
+        selected_candidate_idx=torch.tensor([[2, 0]], dtype=torch.long)
+    )
+    selected_backend_actions = torch.zeros((1, 2, 2), dtype=torch.float32)
+
+    selected_targets = eval_routeaware_cli._selected_target_speeds_for_diagnostics(
+        config,
+        candidate_batch,
+        execution_routing,
+        selected_backend_actions,
+    )
+
+    assert selected_targets is not None
+    assert selected_targets[0].tolist() == pytest.approx([3.0, 4.0])
+
+
 def test_router_follow_loss_uses_squashed_mean_positive_advantages_and_alive_mask():
     train_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.train_routeaware")
     actor_mean = torch.tensor(
@@ -7365,6 +7390,157 @@ def test_evaluate_routeaware_cli_parses_route_feasibility_args(monkeypatch):
     assert args.route_center_deviation_penalty_weight == pytest.approx(0.25)
     assert args.force_eval_tesla_target_speed_mps == pytest.approx(3.0)
     assert args.force_eval_center_candidate is True
+
+
+def test_evaluate_routeaware_cli_parses_per_agent_vehicle_blueprints(monkeypatch):
+    eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "evaluate_routeaware.py",
+            "--evaluation-agent-blueprint",
+            "car2=vehicle.volkswagen.t2",
+            "--evaluation-agent-blueprint",
+            "car3=vehicle.citroen.c3",
+        ],
+    )
+
+    args = eval_routeaware_cli.parse_args()
+
+    assert args.evaluation_agent_blueprint == [
+        ("car2", "vehicle.volkswagen.t2"),
+        ("car3", "vehicle.citroen.c3"),
+    ]
+
+
+def test_evaluate_routeaware_rejects_duplicate_or_unknown_vehicle_overrides():
+    eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
+    config = MAPPOConfig()
+
+    with pytest.raises(ValueError, match="duplicate"):
+        eval_routeaware_cli.normalize_evaluation_agent_blueprints(
+            [
+                ("car2", "vehicle.volkswagen.t2"),
+                ("car2", "vehicle.citroen.c3"),
+            ]
+        )
+    with pytest.raises(ValueError, match="unknown or uncontrolled"):
+        eval_routeaware_cli._resolve_evaluation_vehicle_blueprints(
+            config,
+            None,
+            [("car99", "vehicle.volkswagen.t2")],
+        )
+    with pytest.raises(ValueError, match="cannot be used together"):
+        eval_routeaware_cli._resolve_evaluation_vehicle_blueprints(
+            config,
+            "vehicle.audi.tt",
+            [("car2", "vehicle.volkswagen.t2")],
+        )
+
+
+def test_evaluate_routeaware_requires_exact_vehicle_manifest_coverage(tmp_path):
+    eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
+    manifest_path = tmp_path / "vehicle_dynamics_manifest_v3.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "vehicles": {
+                    "vehicle.volkswagen.t2": {},
+                    "vehicle.citroen.c3": {},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    requested = {
+        "car2": "vehicle.volkswagen.t2",
+        "car3": "vehicle.citroen.c3",
+    }
+
+    digest = eval_routeaware_cli._require_vehicle_manifest_coverage(
+        str(manifest_path),
+        requested,
+        label="test manifest",
+    )
+
+    assert len(digest) == 64
+    with pytest.raises(ValueError, match="fallback is forbidden"):
+        eval_routeaware_cli._require_vehicle_manifest_coverage(
+            str(manifest_path),
+            {"car2": "vehicle.audi.tt"},
+            label="test manifest",
+        )
+
+
+def test_legacy_backend_per_agent_vehicle_override_precedes_global_pool(tmp_path):
+    raw_env = _FakeSceneConfiguredEnv()
+    dynamics_manifest = tmp_path / "vehicle_dynamics.json"
+    dynamics_manifest.write_text(
+        json.dumps(
+            {
+                "vehicles": {
+                    "vehicle.audi.tt": {
+                        "vehicle_type": "tesla",
+                        "physical": {
+                            "wheelbase": 2.5,
+                            "delta_max": 0.5,
+                            "a_max": 3.0,
+                            "brake_max": 6.0,
+                            "speed_max_operating": 12.0,
+                            "launch_throttle_min": 0.0,
+                        },
+                        "control_heuristics": {
+                            "speed_gain": 1.0,
+                            "target_gain": 1.0,
+                            "lookahead_base": 2.0,
+                            "lookahead_gain": 1.0,
+                        },
+                    },
+                    "vehicle.volkswagen.t2": {
+                        "vehicle_type": "carlacola",
+                        "physical": {
+                            "wheelbase": 2.8,
+                            "delta_max": 0.4,
+                            "a_max": 2.1,
+                            "brake_max": 5.0,
+                            "speed_max_operating": 10.0,
+                            "launch_throttle_min": 0.0,
+                        },
+                        "control_heuristics": {
+                            "speed_gain": 0.8,
+                            "target_gain": 0.9,
+                            "lookahead_base": 2.5,
+                            "lookahead_gain": 1.2,
+                        },
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = MAPPOConfig(
+        training_vehicle_blueprints=["vehicle.audi.tt"],
+        vehicle_dynamics_source="carla_calibrated",
+        vehicle_dynamics_manifest=str(dynamics_manifest),
+    )
+    setattr(
+        config,
+        "_evaluation_vehicle_blueprints_by_agent",
+        {"car2": "vehicle.volkswagen.t2"},
+    )
+
+    backend = LegacyMACADBackend(config=config, raw_env=raw_env)
+
+    actors = raw_env.configs["actors"]
+    assert actors["car1"]["vehicle_blueprint_pool"] == ["vehicle.audi.tt"]
+    assert actors["car2"]["vehicle_blueprint_pool"] == ["vehicle.volkswagen.t2"]
+    assert actors["car2"]["active_vehicle_blueprint"] == "vehicle.volkswagen.t2"
+    specs = {spec.agent_id: spec for spec in backend.scene_metadata().agent_specs}
+    assert specs["car2"].blueprint == "vehicle.volkswagen.t2"
+    assert specs["car2"].a_max == pytest.approx(2.1)
+    assert "vehicle_blueprint_pool" not in actors["car3"]
+    assert "vehicle_blueprint_pool" not in actors["ego"]
 
 
 def test_force_eval_center_candidate_changes_only_execution_index():
@@ -8198,6 +8374,43 @@ def test_evaluate_routeaware_wrapper_builds_intersection_scene_argv(monkeypatch)
     assert "--episodes" in argv and "7" in argv
     assert "--device" in argv and "cpu" in argv
     assert "--greedy" in argv
+
+
+def test_evaluate_routeaware_wrapper_injects_per_agent_vehicle_condition(monkeypatch):
+    evaluate_wrapper = importlib.import_module("scripts.evaluate_mappo_routeaware")
+    fake_checkpoint = ROOT / "logs" / "cleanrl_mappo" / "intersection2npc_demo" / "checkpoints" / "mappo_step_10.pt"
+    formal_manifest = ROOT / "artifacts" / "shared_ppo_v1" / "dynamics" / "vehicle_dynamics_manifest_v3.json"
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_CHECKPOINT_PATH", str(fake_checkpoint))
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EVAL_OVERRIDES", {"episodes": 5, "device": "cpu"})
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EXTRA_ARGS", [])
+    monkeypatch.setattr(
+        evaluate_wrapper,
+        "SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS",
+        {
+            "car2": "vehicle.volkswagen.t2",
+            "car3": "vehicle.citroen.c3",
+        },
+    )
+    monkeypatch.setattr(
+        evaluate_wrapper,
+        "SCRIPT_EVALUATION_VEHICLE_DYNAMICS_MANIFEST",
+        str(formal_manifest),
+    )
+
+    argv = evaluate_wrapper.build_script_argv(["evaluate_mappo_routeaware.py"])
+
+    pairs = [
+        argv[index + 1]
+        for index, value in enumerate(argv)
+        if value == "--evaluation-agent-blueprint"
+    ]
+    assert pairs == [
+        "car2=vehicle.volkswagen.t2",
+        "car3=vehicle.citroen.c3",
+    ]
+    assert argv[argv.index("--vehicle-dynamics-manifest") + 1] == str(formal_manifest)
+    output_dir = argv[argv.index("--output-dir") + 1]
+    assert "car2-volkswagen_t2_car3-citroen_c3" in output_dir
 
 
 def test_evaluate_routeaware_wrapper_defaults_to_randomized_geometry_report(monkeypatch):

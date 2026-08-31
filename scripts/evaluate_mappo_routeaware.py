@@ -39,7 +39,7 @@ SCRIPT_SCENE_KEY = "intersection2npc"
 # earlier checkpoint with latest.pt, only change this value and run this file.
 SCRIPT_CHECKPOINT_PATH: str | None = (
     "/home/simplexity/zxr/mappo/mappo/logs/cleanrl_mappo/"
-    "intersection2npc_20260814_203825/checkpoints/mappo_step_550400.pt"
+    "intersection2npc_20260814_203825/checkpoints/mappo_step_655360.pt"
 )
 SCRIPT_NPC_REWARD_VERSION: str | None = None
 SCRIPT_IMAGE_ENCODER_VARIANT: str | None = None
@@ -50,6 +50,18 @@ SCRIPT_VEHICLE_DYNAMICS_MANIFEST: str | None = (
     "/home/simplexity/zxr/mappo/mappo/logs/vehicle_dynamics/"
     "town03_default_calibration/calibrated_vehicle_dynamics.json"
 )
+# Evaluation-only vehicle replacement.  Unlisted controlled agents keep the
+# blueprint declared by the selected scenario.  Change only this mapping for
+# future vehicle-generalization evaluations.
+SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS: dict[str, str] = {
+    "car2": "vehicle.volkswagen.t2",
+    "car3": "vehicle.citroen.c3",
+}
+SCRIPT_EVALUATION_VEHICLE_DYNAMICS_MANIFEST: str | None = (
+    "/home/simplexity/zxr/mappo/mappo/artifacts/shared_ppo_v1/dynamics/"
+    "vehicle_dynamics_manifest_v3.json"
+)
+SCRIPT_EVALUATION_VEHICLE_DYNAMICS_SOURCE = "carla_calibrated"
 EVAL_SCRIPT_PROFILES = {
     # Use this first to compare candidate checkpoints.  It preserves the
     # training episode boundary (a collision does not terminate the episode).
@@ -95,8 +107,17 @@ EVAL_SCRIPT_PROFILES = {
         "greedy": False,
         "terminate_on_collision_to_ego": False,
     },
+    # Short CUDA run used to separate policy speed output from CARLA execution.
+    "speed_diagnostic": {
+        "episodes": 10,
+        "output_dir": None,
+        "device": "cuda",
+        "greedy": False,
+        "terminate_on_collision_to_ego": False,
+        "eval_start_jitter_enabled": False,
+    },
 }
-SCRIPT_EVAL_PROFILE_KEY = "paper_report"
+SCRIPT_EVAL_PROFILE_KEY = "speed_diagnostic"
 # Match the formal training launcher's process-level CARLA safety net.
 # Set to 0 to disable automatic evaluation recovery.
 SCRIPT_MAX_AUTO_RESTARTS = 5
@@ -129,13 +150,20 @@ def _default_script_output_dir(
     checkpoint_path: str,
     scene_key: str,
     profile_key: str,
+    evaluation_vehicle_blueprints: dict[str, str] | None = None,
 ) -> Path:
     checkpoint = Path(checkpoint_path).expanduser()
+    condition_suffix = evaluation_vehicle_condition_slug(
+        evaluation_vehicle_blueprints or {}
+    )
+    output_name = "{0}_{1}".format(checkpoint.stem, profile_key)
+    if condition_suffix:
+        output_name = "{0}_{1}".format(output_name, condition_suffix)
     return (
         checkpoint.parent.parent
         / "evaluation"
         / scene_key
-        / "{0}_{1}".format(checkpoint.stem, profile_key)
+        / output_name
     )
 
 
@@ -195,6 +223,7 @@ def build_script_argv(argv: list[str]) -> list[str]:
                 checkpoint_path,
                 scene.key,
                 SCRIPT_EVAL_PROFILE_KEY,
+                SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS,
             )
         )
     cli_args = [argv[0], checkpoint_path]
@@ -206,10 +235,33 @@ def build_script_argv(argv: list[str]) -> list[str]:
         cli_args.extend(["--frame-stack", str(int(SCRIPT_FRAMESTACK))])
     if SCRIPT_ROUTE_SCORE_THRESHOLD_MANIFEST is not None:
         cli_args.extend(["--route-score-threshold-manifest", str(SCRIPT_ROUTE_SCORE_THRESHOLD_MANIFEST)])
-    if SCRIPT_VEHICLE_DYNAMICS_SOURCE is not None:
-        cli_args.extend(["--vehicle-dynamics-source", normalize_vehicle_dynamics_source(SCRIPT_VEHICLE_DYNAMICS_SOURCE)])
-    if SCRIPT_VEHICLE_DYNAMICS_MANIFEST is not None:
-        cli_args.extend(["--vehicle-dynamics-manifest", str(SCRIPT_VEHICLE_DYNAMICS_MANIFEST)])
+    effective_vehicle_dynamics_source = (
+        SCRIPT_EVALUATION_VEHICLE_DYNAMICS_SOURCE
+        if SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS
+        else SCRIPT_VEHICLE_DYNAMICS_SOURCE
+    )
+    if effective_vehicle_dynamics_source is not None:
+        cli_args.extend(
+            [
+                "--vehicle-dynamics-source",
+                normalize_vehicle_dynamics_source(effective_vehicle_dynamics_source),
+            ]
+        )
+    effective_vehicle_dynamics_manifest = (
+        SCRIPT_EVALUATION_VEHICLE_DYNAMICS_MANIFEST
+        if SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS
+        else SCRIPT_VEHICLE_DYNAMICS_MANIFEST
+    )
+    if effective_vehicle_dynamics_manifest is not None:
+        cli_args.extend(
+            ["--vehicle-dynamics-manifest", str(effective_vehicle_dynamics_manifest)]
+        )
+    for agent_id, blueprint in sorted(
+        SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS.items()
+    ):
+        cli_args.extend(
+            ["--evaluation-agent-blueprint", "{}={}".format(agent_id, blueprint)]
+        )
     for key, value in overrides.items():
         if value is None:
             continue
@@ -432,6 +484,13 @@ if __name__ == '__main__':
                 else normalize_image_encoder_variant(SCRIPT_IMAGE_ENCODER_VARIANT),
                 "checkpoint-default" if SCRIPT_FRAMESTACK is None else int(SCRIPT_FRAMESTACK),
             )
+        )
+        print(
+            "Right-click evaluation vehicles:",
+            json.dumps(
+                SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS,
+                sort_keys=True,
+            ),
         )
         print("Resolved argv:", " ".join(resolved_argv))
         supervised_command = [sys.executable, str(_THIS_FILE)] + resolved_argv[1:]

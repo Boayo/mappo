@@ -27,7 +27,15 @@ class LegacyMACADBackend:
 
     def _apply_vehicle_blueprint_pool(self) -> None:
         pool = list(self._config.training_vehicle_blueprints)
-        if not pool:
+        per_agent = dict(
+            getattr(
+                self._config,
+                "_evaluation_vehicle_blueprints_by_agent",
+                {},
+            )
+            or {}
+        )
+        if not pool and not per_agent:
             return
         configs = getattr(self.raw_env, "configs", None)
         actor_maps = []
@@ -44,7 +52,16 @@ class LegacyMACADBackend:
                     continue
                 if bool(actor_cfg.get("auto_control", False)):
                     continue
-                actor_cfg["vehicle_blueprint_pool"] = list(pool)
+                if actor_id in per_agent:
+                    selected_blueprint = str(per_agent[actor_id])
+                    actor_cfg["vehicle_blueprint_pool"] = [selected_blueprint]
+                    # Scene metadata and AgentSpec are built before the first
+                    # CARLA reset.  Mark the deterministic selection now so
+                    # dynamics conditioning cannot retain the scenario's
+                    # original Tesla/CarlaCola blueprint.
+                    actor_cfg["active_vehicle_blueprint"] = selected_blueprint
+                elif pool:
+                    actor_cfg["vehicle_blueprint_pool"] = list(pool)
 
     @classmethod
     def from_config(cls, config: MAPPOConfig) -> "LegacyMACADBackend":
