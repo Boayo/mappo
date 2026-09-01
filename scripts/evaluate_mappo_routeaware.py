@@ -248,13 +248,16 @@ def _default_script_output_dir(
     checkpoint = Path(checkpoint_path).expanduser()
     if profile_key == "os_rs_comparison":
         max_steps = int(evaluation_max_episode_steps or 100)
-        return (
+        policy_root = (
             checkpoint.parent.parent
             / "evaluation"
             / scene_key
             / "comparison_{}step".format(max_steps)
             / str(evaluation_policy)
         )
+        if evaluation_policy == "random_strategy":
+            return policy_root / RANDOM_STRATEGY_IMPLEMENTATION_VERSION
+        return policy_root
     condition_suffix = evaluation_vehicle_condition_slug(
         evaluation_vehicle_blueprints or {}
     )

@@ -7640,9 +7640,23 @@ def test_random_strategy_actions_are_bounded_and_resume_stable():
     assert first.dtype == np.float32
     assert np.all(first >= -1.0)
     assert np.all(first <= 1.0)
+    assert first[0] > 0.0
+    action_templates = np.asarray(
+        eval_routeaware_cli.AMACOLLISION_RANDOM_STRATEGY_ACTIONS,
+        dtype=np.float32,
+    )
+    assert any(np.array_equal(first, template) for template in action_templates)
     assert np.array_equal(first, resumed)
     assert not np.array_equal(first, other_step)
     assert not np.array_equal(first, other_agent)
+
+    sampled_actions = {
+        tuple(eval_routeaware_cli.random_strategy_action(1, 0, step, "car2"))
+        for step in range(1_000)
+    }
+    expected_actions = {tuple(template) for template in action_templates}
+    assert sampled_actions == expected_actions
+    assert all(forward > 0.0 for forward, _ in sampled_actions)
 
 
 def test_legacy_backend_configures_os_and_rs_without_changing_controlled_metadata():
@@ -8790,6 +8804,11 @@ def test_os_rs_protocol_changes_evaluation_signature():
     assert mappo != random_seed_1
     assert random_seed_1 != random_seed_2
     assert random_seed_1 != random_200_steps
+    assert mappo["random_strategy_implementation_version"] is None
+    assert (
+        random_seed_1["random_strategy_implementation_version"]
+        == eval_routeaware_cli.RANDOM_STRATEGY_IMPLEMENTATION_VERSION
+    )
 
 
 def test_os_rs_default_output_directories_are_isolated():
@@ -8814,9 +8833,10 @@ def test_os_rs_default_output_directories_are_isolated():
         evaluation_max_episode_steps=100,
     )
 
-    assert random_dir.name == "random_strategy"
+    assert random_dir.name == eval_routeaware_cli.RANDOM_STRATEGY_IMPLEMENTATION_VERSION
+    assert random_dir.parent.name == "random_strategy"
     assert optimal_dir.name == "optimal_strategy"
-    assert random_dir.parent.name == "comparison_100step"
+    assert random_dir.parent.parent.name == "comparison_100step"
     assert optimal_dir.parent.name == "comparison_100step"
     assert random_dir != optimal_dir
 
@@ -8881,8 +8901,9 @@ def test_evaluate_routeaware_wrapper_builds_aligned_random_strategy_comparison(m
         == evaluate_wrapper.SCRIPT_VEHICLE_DYNAMICS_MANIFEST
     )
     output_dir = Path(argv[argv.index("--output-dir") + 1])
-    assert output_dir.name == "random_strategy"
-    assert output_dir.parent.name == "comparison_100step"
+    assert output_dir.name == evaluate_wrapper.RANDOM_STRATEGY_IMPLEMENTATION_VERSION
+    assert output_dir.parent.name == "random_strategy"
+    assert output_dir.parent.parent.name == "comparison_100step"
 
 
 def test_evaluate_routeaware_wrapper_builds_optimal_strategy_in_separate_directory(monkeypatch):

@@ -95,6 +95,22 @@ SUPPORTED_EVALUATION_POLICIES = (
     'random_strategy',
     'optimal_strategy',
 )
+RANDOM_STRATEGY_IMPLEMENTATION_VERSION = 'amacollision_discrete_v1'
+# AMACollision samples its discrete Gym action space rather than sampling two
+# independent continuous controls.  Every template applies positive throttle,
+# which is essential to reproducing its RS baseline instead of alternating
+# randomly between throttle and brake.
+AMACOLLISION_RANDOM_STRATEGY_ACTIONS = (
+    (0.50, 0.00),
+    (0.40, -0.50),
+    (0.40, 0.50),
+    (0.75, 0.00),
+    (0.25, 0.00),
+    (0.45, -0.20),
+    (0.45, 0.20),
+    (0.30, -0.75),
+    (0.30, 0.75),
+)
 
 
 def normalize_evaluation_policy(value: str) -> str:
@@ -115,7 +131,7 @@ def random_strategy_action(
     step: int,
     agent_id: str,
 ) -> np.ndarray:
-    """Return one deterministic AMACollision-style random [forward, steer]."""
+    """Sample one deterministic action from AMACollision's discrete RS set."""
     rng = random.Random(
         'random-strategy:{}:{}:{}:{}'.format(
             int(seed),
@@ -125,7 +141,9 @@ def random_strategy_action(
         )
     )
     return np.asarray(
-        [rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0)],
+        AMACOLLISION_RANDOM_STRATEGY_ACTIONS[
+            rng.randrange(len(AMACOLLISION_RANDOM_STRATEGY_ACTIONS))
+        ],
         dtype=np.float32,
     )
 
@@ -449,11 +467,14 @@ def _default_output_dir(
     root = checkpoint.parent.parent / 'evaluation'
     policy = normalize_evaluation_policy(evaluation_policy)
     if policy != 'mappo':
-        return (
+        policy_root = (
             root
             / 'comparison_{}step'.format(int(evaluation_max_episode_steps))
             / policy
         )
+        if policy == 'random_strategy':
+            return policy_root / RANDOM_STRATEGY_IMPLEMENTATION_VERSION
+        return policy_root
     mapping = dict(evaluation_vehicle_blueprints or {})
     if not mapping:
         return root
@@ -718,6 +739,11 @@ def _evaluation_state_signature(
         'controlled_agents': list(controlled_agents),
         'evaluation_policy': normalize_evaluation_policy(evaluation_policy),
         'random_strategy_seed': int(random_strategy_seed),
+        'random_strategy_implementation_version': (
+            RANDOM_STRATEGY_IMPLEMENTATION_VERSION
+            if normalize_evaluation_policy(evaluation_policy) == 'random_strategy'
+            else None
+        ),
         'mode': 'greedy' if greedy else 'stochastic',
         'terminate_on_collision_to_ego': bool(terminate_on_collision_to_ego),
         'eval_start_jitter': dict(jitter_config),
@@ -1329,6 +1355,11 @@ def evaluate(
     random_strategy_seed: int = 1,
 ) -> None:
     evaluation_policy = normalize_evaluation_policy(evaluation_policy)
+    random_strategy_implementation_version = (
+        RANDOM_STRATEGY_IMPLEMENTATION_VERSION
+        if evaluation_policy == 'random_strategy'
+        else None
+    )
     evaluation_max_episode_steps = int(evaluation_max_episode_steps)
     if evaluation_max_episode_steps < 1:
         raise ValueError('--evaluation-max-episode-steps must be positive')
@@ -1387,6 +1418,7 @@ def evaluate(
             'episodes': int(episodes),
             'evaluation_policy': evaluation_policy,
             'random_strategy_seed': int(random_strategy_seed),
+            'random_strategy_implementation_version': random_strategy_implementation_version,
             'evaluation_max_episode_steps': evaluation_max_episode_steps,
             'mode': 'greedy' if greedy else 'stochastic',
             'device': str(device),
@@ -1620,6 +1652,7 @@ def evaluate(
             'episodes_completed': completed_episodes,
             'evaluation_policy': evaluation_policy,
             'random_strategy_seed': int(random_strategy_seed),
+            'random_strategy_implementation_version': random_strategy_implementation_version,
             'evaluation_max_episode_steps': evaluation_max_episode_steps,
             'mode': 'greedy' if greedy else 'stochastic',
             'device': str(device),
@@ -1689,6 +1722,7 @@ def evaluate(
                 'episodes_completed': completed_episodes,
                 'evaluation_policy': evaluation_policy,
                 'random_strategy_seed': int(random_strategy_seed),
+                'random_strategy_implementation_version': random_strategy_implementation_version,
                 'evaluation_max_episode_steps': evaluation_max_episode_steps,
                 'mode': 'greedy' if greedy else 'stochastic',
                 'device': str(device),
@@ -2663,6 +2697,7 @@ def evaluate(
                 'episode': episode,
                 'checkpoint': resolved_checkpoint,
                 'evaluation_policy': evaluation_policy,
+                'random_strategy_implementation_version': random_strategy_implementation_version,
                 'npc_reward_version': config.npc_reward_version,
                 'image_encoder_variant': config.image_encoder_variant,
                 'frame_stack': config.frame_stack,
@@ -2949,6 +2984,7 @@ def evaluate(
                 {
                     'episode': episode,
                     'evaluation_policy': evaluation_policy,
+                    'random_strategy_implementation_version': random_strategy_implementation_version,
                     'npc_reward_version': config.npc_reward_version,
                     'image_encoder_variant': config.image_encoder_variant,
                     'frame_stack': config.frame_stack,
@@ -3048,6 +3084,7 @@ def evaluate(
                     'episodes_completed': len(episode_rows),
                     'evaluation_policy': evaluation_policy,
                     'random_strategy_seed': int(random_strategy_seed),
+                    'random_strategy_implementation_version': random_strategy_implementation_version,
                     'evaluation_max_episode_steps': evaluation_max_episode_steps,
                     'mode': 'greedy' if greedy else 'stochastic',
                     'device': str(device),
@@ -3213,6 +3250,7 @@ def evaluate(
         summary: Dict[str, Any] = {
             'checkpoint': resolved_checkpoint,
             'evaluation_policy': evaluation_policy,
+            'random_strategy_implementation_version': random_strategy_implementation_version,
             'evaluation_max_episode_steps': evaluation_max_episode_steps,
             'npc_reward_version': config.npc_reward_version,
             'image_encoder_variant': config.image_encoder_variant,
@@ -3438,6 +3476,7 @@ def evaluate(
         write_summary_csv(summary_csv, summary)
         paper_summary: Dict[str, Any] = {
             'evaluation_policy': evaluation_policy,
+            'random_strategy_implementation_version': random_strategy_implementation_version,
             'evaluation_max_episode_steps': evaluation_max_episode_steps,
             'npc_reward_version': config.npc_reward_version,
             'image_encoder_variant': config.image_encoder_variant,
@@ -3517,6 +3556,7 @@ def evaluate(
                 'episodes': int(episodes),
                 'evaluation_policy': evaluation_policy,
                 'random_strategy_seed': int(random_strategy_seed),
+                'random_strategy_implementation_version': random_strategy_implementation_version,
                 'evaluation_max_episode_steps': evaluation_max_episode_steps,
                 'mode': 'greedy' if greedy else 'stochastic',
                 'device': str(device),
