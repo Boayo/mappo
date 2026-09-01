@@ -175,6 +175,21 @@ class MACADAdapter:
     def apply_route_control_mode_override(self) -> None:
         self._apply_route_control_mode_override()
 
+    def configure_evaluation_policy(self, evaluation_policy: str) -> None:
+        setter = getattr(self._backend, "configure_evaluation_policy", None)
+        if not callable(setter):
+            if str(evaluation_policy).strip().lower() != "mappo":
+                raise RuntimeError(
+                    "The selected environment backend does not support evaluation-only policies."
+                )
+            return
+        setter(
+            evaluation_policy,
+            ego_agent_id=self.config.ego_agent_id,
+            controlled_agents=self.config.controlled_agents,
+        )
+        self._actor_configs = self._backend.actor_configs()
+
     def _team_reward_defaults(self) -> Tuple[float, float, float, float]:
         legacy_values = (
             float(self.config.team_collision_to_ego_bonus),

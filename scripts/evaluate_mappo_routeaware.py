@@ -53,10 +53,7 @@ SCRIPT_VEHICLE_DYNAMICS_MANIFEST: str | None = (
 # Evaluation-only vehicle replacement.  Unlisted controlled agents keep the
 # blueprint declared by the selected scenario.  Change only this mapping for
 # future vehicle-generalization evaluations.
-SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS: dict[str, str] = {
-    "car2": "vehicle.volkswagen.t2",
-    "car3": "vehicle.citroen.c3",
-}
+SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS: dict[str, str] = {}
 SCRIPT_EVALUATION_VEHICLE_DYNAMICS_MANIFEST: str | None = (
     "/home/simplexity/zxr/mappo/mappo/artifacts/shared_ppo_v1/dynamics/"
     "vehicle_dynamics_manifest_v3.json"
@@ -122,7 +119,7 @@ SCRIPT_DIAGNOSTIC_CONDITIONS: dict[str, dict[str, object]] = {
         "accel_cap_mps2": None,
     },
 }
-SCRIPT_DIAGNOSTIC_CONDITION_KEY = "unseen_v3_role_capped"
+SCRIPT_DIAGNOSTIC_CONDITION_KEY: str | None = None
 EVAL_SCRIPT_PROFILES = {
     # Use this first to compare candidate checkpoints.  It preserves the
     # training episode boundary (a collision does not terminate the episode).
@@ -160,6 +157,22 @@ EVAL_SCRIPT_PROFILES = {
         "eval_start_jitter_yaw_deg": 5.0,
         "eval_start_jitter_seed": 1,
     },
+    # Formal OS/RS comparison.  This intentionally copies paper_report and
+    # restores the 100-step horizon used by Intersection2NPC training and the
+    # completed Ours evaluation.
+    "os_rs_comparison": {
+        "episodes": 500,
+        "output_dir": None,
+        "device": "cuda",
+        "greedy": False,
+        "terminate_on_collision_to_ego": True,
+        "eval_start_jitter_enabled": True,
+        "eval_start_jitter_longitudinal_m": 5.0,
+        "eval_start_jitter_lateral_m": 0.4,
+        "eval_start_jitter_yaw_deg": 5.0,
+        "eval_start_jitter_seed": 1,
+        "evaluation_max_episode_steps": 100,
+    },
     # Quick sanity check before a longer evaluation.
     "quick_check": {
         "episodes": 5,
@@ -178,7 +191,9 @@ EVAL_SCRIPT_PROFILES = {
         "eval_start_jitter_enabled": False,
     },
 }
-SCRIPT_EVAL_PROFILE_KEY = "speed_diagnostic"
+SCRIPT_EVAL_PROFILE_KEY = "os_rs_comparison"
+SCRIPT_EVALUATION_POLICY = "random_strategy"
+SCRIPT_RANDOM_STRATEGY_SEED = 1
 # Match the formal training launcher's process-level CARLA safety net.
 # Set to 0 to disable automatic evaluation recovery.
 SCRIPT_MAX_AUTO_RESTARTS = 5
@@ -227,8 +242,19 @@ def _default_script_output_dir(
     scene_key: str,
     profile_key: str,
     evaluation_vehicle_blueprints: dict[str, str] | None = None,
+    evaluation_policy: str = "mappo",
+    evaluation_max_episode_steps: int | None = None,
 ) -> Path:
     checkpoint = Path(checkpoint_path).expanduser()
+    if profile_key == "os_rs_comparison":
+        max_steps = int(evaluation_max_episode_steps or 100)
+        return (
+            checkpoint.parent.parent
+            / "evaluation"
+            / scene_key
+            / "comparison_{}step".format(max_steps)
+            / str(evaluation_policy)
+        )
     condition_suffix = evaluation_vehicle_condition_slug(
         evaluation_vehicle_blueprints or {}
     )
@@ -290,6 +316,7 @@ def build_script_argv(argv: list[str]) -> list[str]:
         return list(argv)
 
     scene = resolve_script_scene(SCRIPT_SCENE_KEY)
+    evaluation_policy = normalize_evaluation_policy(SCRIPT_EVALUATION_POLICY)
     checkpoint_path = SCRIPT_CHECKPOINT_PATH or str(resolve_latest_scene_checkpoint(scene))
     overrides = resolve_eval_profile(SCRIPT_EVAL_PROFILE_KEY)
     overrides.update(SCRIPT_EVAL_OVERRIDES)
@@ -323,9 +350,15 @@ def build_script_argv(argv: list[str]) -> list[str]:
                 scene.key,
                 output_profile_key,
                 evaluation_blueprints,
+                evaluation_policy,
+                int(overrides.get("evaluation_max_episode_steps", 100)),
             )
         )
     cli_args = [argv[0], checkpoint_path]
+    cli_args.extend(["--evaluation-policy", evaluation_policy])
+    cli_args.extend(
+        ["--random-strategy-seed", str(int(SCRIPT_RANDOM_STRATEGY_SEED))]
+    )
     if SCRIPT_NPC_REWARD_VERSION is not None:
         cli_args.extend(["--npc-reward-version", normalize_npc_reward_version(SCRIPT_NPC_REWARD_VERSION)])
     if SCRIPT_IMAGE_ENCODER_VARIANT is not None:
@@ -577,6 +610,7 @@ if __name__ == '__main__':
         scene = resolve_script_scene(SCRIPT_SCENE_KEY)
         validate_right_click_checkpoint(resolved_argv[1], scene)
         print("Right-click eval profile:", SCRIPT_EVAL_PROFILE_KEY)
+        print("Right-click evaluation policy:", SCRIPT_EVALUATION_POLICY)
         print("Evaluation checkpoint:", resolved_argv[1])
         print("Model/environment configuration source: checkpoint config")
         print(

@@ -7606,6 +7606,78 @@ def test_evaluate_routeaware_cli_parses_per_agent_vehicle_blueprints(monkeypatch
     ]
 
 
+def test_evaluate_routeaware_cli_parses_os_rs_protocol(monkeypatch):
+    eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "evaluate_routeaware.py",
+            "--evaluation-policy",
+            "random_strategy",
+            "--evaluation-max-episode-steps",
+            "100",
+            "--random-strategy-seed",
+            "7",
+        ],
+    )
+
+    args = eval_routeaware_cli.parse_args()
+
+    assert args.evaluation_policy == "random_strategy"
+    assert args.evaluation_max_episode_steps == 100
+    assert args.random_strategy_seed == 7
+
+
+def test_random_strategy_actions_are_bounded_and_resume_stable():
+    eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
+
+    first = eval_routeaware_cli.random_strategy_action(1, 9, 17, "car2")
+    resumed = eval_routeaware_cli.random_strategy_action(1, 9, 17, "car2")
+    other_step = eval_routeaware_cli.random_strategy_action(1, 9, 18, "car2")
+    other_agent = eval_routeaware_cli.random_strategy_action(1, 9, 17, "car3")
+
+    assert first.dtype == np.float32
+    assert np.all(first >= -1.0)
+    assert np.all(first <= 1.0)
+    assert np.array_equal(first, resumed)
+    assert not np.array_equal(first, other_step)
+    assert not np.array_equal(first, other_agent)
+
+
+def test_legacy_backend_configures_os_and_rs_without_changing_controlled_metadata():
+    raw_env = _FakeSceneConfiguredEnv(max_steps=100)
+    backend = LegacyMACADBackend(config=MAPPOConfig(), raw_env=raw_env)
+    controlled_before = backend.scene_metadata().controlled_agents
+    assert controlled_before == ("car1", "car2")
+
+    backend.configure_evaluation_policy(
+        "optimal_strategy",
+        ego_agent_id="ego",
+        controlled_agents=controlled_before,
+    )
+
+    for agent_id in controlled_before:
+        actor = raw_env.configs["actors"][agent_id]
+        assert actor["auto_control"] is True
+        assert actor["route_follower_control"] is False
+        assert actor["frame_skip"] is False
+        assert actor["behavior_agent_ignore_obstacles"] is False
+        assert actor["behavior_agent_ignore_traffic_lights"] is False
+    assert backend.scene_metadata().controlled_agents == controlled_before
+
+    backend.configure_evaluation_policy(
+        "random_strategy",
+        ego_agent_id="ego",
+        controlled_agents=controlled_before,
+    )
+    for agent_id in controlled_before:
+        actor = raw_env.configs["actors"][agent_id]
+        assert actor["auto_control"] is False
+        assert actor["route_follower_control"] is False
+        assert actor["frame_skip"] is False
+
+
 def test_evaluate_routeaware_rejects_duplicate_or_unknown_vehicle_overrides():
     eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
     config = MAPPOConfig()
@@ -8573,6 +8645,9 @@ def test_evaluate_routeaware_wrapper_injects_per_agent_vehicle_condition(monkeyp
     fake_checkpoint = ROOT / "logs" / "cleanrl_mappo" / "intersection2npc_demo" / "checkpoints" / "mappo_step_10.pt"
     formal_manifest = ROOT / "artifacts" / "shared_ppo_v1" / "dynamics" / "vehicle_dynamics_manifest_v3.json"
     monkeypatch.setattr(evaluate_wrapper, "SCRIPT_CHECKPOINT_PATH", str(fake_checkpoint))
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EVAL_PROFILE_KEY", "paper_report")
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EVALUATION_POLICY", "mappo")
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_DIAGNOSTIC_CONDITION_KEY", None)
     monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EVAL_OVERRIDES", {"episodes": 5, "device": "cpu"})
     monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EXTRA_ARGS", [])
     monkeypatch.setattr(
@@ -8609,6 +8684,7 @@ def test_evaluate_routeaware_wrapper_diagnostic_conditions(monkeypatch):
     evaluate_wrapper = importlib.import_module("scripts.evaluate_mappo_routeaware")
     fake_checkpoint = ROOT / "logs" / "cleanrl_mappo" / "intersection2npc_demo" / "checkpoints" / "mappo_step_10.pt"
     monkeypatch.setattr(evaluate_wrapper, "SCRIPT_CHECKPOINT_PATH", str(fake_checkpoint))
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EVALUATION_POLICY", "mappo")
     monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EVAL_OVERRIDES", {"episodes": 5})
     monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EXTRA_ARGS", [])
     monkeypatch.setattr(evaluate_wrapper, "SCRIPT_DIAGNOSTIC_CONDITION_KEY", "seen_v3_raw")
@@ -8676,6 +8752,75 @@ def test_target_speed_cap_changes_evaluation_signature():
     assert capped != uncapped
 
 
+def test_os_rs_protocol_changes_evaluation_signature():
+    eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
+    common = dict(
+        checkpoint_path="checkpoint.pt",
+        controlled_agents=["car2", "car3"],
+        greedy=False,
+        terminate_on_collision_to_ego=True,
+        jitter_config={"enabled": True, "seed": 1},
+    )
+
+    mappo = eval_routeaware_cli._evaluation_state_signature(
+        **common,
+        evaluation_policy="mappo",
+        evaluation_max_episode_steps=100,
+        random_strategy_seed=1,
+    )
+    random_seed_1 = eval_routeaware_cli._evaluation_state_signature(
+        **common,
+        evaluation_policy="random_strategy",
+        evaluation_max_episode_steps=100,
+        random_strategy_seed=1,
+    )
+    random_seed_2 = eval_routeaware_cli._evaluation_state_signature(
+        **common,
+        evaluation_policy="random_strategy",
+        evaluation_max_episode_steps=100,
+        random_strategy_seed=2,
+    )
+    random_200_steps = eval_routeaware_cli._evaluation_state_signature(
+        **common,
+        evaluation_policy="random_strategy",
+        evaluation_max_episode_steps=200,
+        random_strategy_seed=1,
+    )
+
+    assert mappo != random_seed_1
+    assert random_seed_1 != random_seed_2
+    assert random_seed_1 != random_200_steps
+
+
+def test_os_rs_default_output_directories_are_isolated():
+    eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
+    checkpoint = str(
+        ROOT
+        / "logs"
+        / "cleanrl_mappo"
+        / "intersection2npc_demo"
+        / "checkpoints"
+        / "latest.pt"
+    )
+
+    random_dir = eval_routeaware_cli._default_output_dir(
+        checkpoint,
+        evaluation_policy="random_strategy",
+        evaluation_max_episode_steps=100,
+    )
+    optimal_dir = eval_routeaware_cli._default_output_dir(
+        checkpoint,
+        evaluation_policy="optimal_strategy",
+        evaluation_max_episode_steps=100,
+    )
+
+    assert random_dir.name == "random_strategy"
+    assert optimal_dir.name == "optimal_strategy"
+    assert random_dir.parent.name == "comparison_100step"
+    assert optimal_dir.parent.name == "comparison_100step"
+    assert random_dir != optimal_dir
+
+
 def test_evaluation_episode_limit_is_independent_of_training_horizon():
     eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
     config = SimpleNamespace(max_episode_steps=100)
@@ -8697,12 +8842,76 @@ def test_evaluation_episode_limit_is_independent_of_training_horizon():
     assert config.max_episode_steps == 200
 
 
+def test_evaluate_routeaware_wrapper_builds_aligned_random_strategy_comparison(monkeypatch):
+    evaluate_wrapper = importlib.import_module("scripts.evaluate_mappo_routeaware")
+    fake_checkpoint = (
+        ROOT
+        / "logs"
+        / "cleanrl_mappo"
+        / "intersection2npc_20260814_203825"
+        / "checkpoints"
+        / "mappo_step_655360.pt"
+    )
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_SCENE_KEY", "intersection2npc")
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_CHECKPOINT_PATH", str(fake_checkpoint))
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EVAL_PROFILE_KEY", "os_rs_comparison")
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EVALUATION_POLICY", "random_strategy")
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_RANDOM_STRATEGY_SEED", 1)
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_DIAGNOSTIC_CONDITION_KEY", None)
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS", {})
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EVAL_OVERRIDES", {"output_dir": None})
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EXTRA_ARGS", [])
+
+    argv = evaluate_wrapper.build_script_argv(["evaluate_mappo_routeaware.py"])
+
+    assert argv[argv.index("--evaluation-policy") + 1] == "random_strategy"
+    assert argv[argv.index("--evaluation-max-episode-steps") + 1] == "100"
+    assert argv[argv.index("--random-strategy-seed") + 1] == "1"
+    assert argv[argv.index("--episodes") + 1] == "500"
+    assert "--stochastic" in argv
+    assert "--terminate-on-collision-to-ego" in argv
+    assert argv[argv.index("--eval-start-jitter-longitudinal-m") + 1] == "5.0"
+    assert argv[argv.index("--eval-start-jitter-lateral-m") + 1] == "0.4"
+    assert argv[argv.index("--eval-start-jitter-yaw-deg") + 1] == "5.0"
+    assert argv[argv.index("--eval-start-jitter-seed") + 1] == "1"
+    assert "--evaluation-agent-blueprint" not in argv
+    assert "vehicle_dynamics_manifest_v3.json" not in " ".join(argv)
+    assert (
+        argv[argv.index("--vehicle-dynamics-manifest") + 1]
+        == evaluate_wrapper.SCRIPT_VEHICLE_DYNAMICS_MANIFEST
+    )
+    output_dir = Path(argv[argv.index("--output-dir") + 1])
+    assert output_dir.name == "random_strategy"
+    assert output_dir.parent.name == "comparison_100step"
+
+
+def test_evaluate_routeaware_wrapper_builds_optimal_strategy_in_separate_directory(monkeypatch):
+    evaluate_wrapper = importlib.import_module("scripts.evaluate_mappo_routeaware")
+    fake_checkpoint = ROOT / "logs" / "cleanrl_mappo" / "intersection2npc_demo" / "checkpoints" / "latest.pt"
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_CHECKPOINT_PATH", str(fake_checkpoint))
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EVAL_PROFILE_KEY", "os_rs_comparison")
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EVALUATION_POLICY", "optimal_strategy")
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_DIAGNOSTIC_CONDITION_KEY", None)
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS", {})
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EVAL_OVERRIDES", {"output_dir": None})
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EXTRA_ARGS", [])
+
+    argv = evaluate_wrapper.build_script_argv(["evaluate_mappo_routeaware.py"])
+
+    assert argv[argv.index("--evaluation-policy") + 1] == "optimal_strategy"
+    output_dir = Path(argv[argv.index("--output-dir") + 1])
+    assert output_dir.name == "optimal_strategy"
+    assert output_dir.parent.name == "comparison_100step"
+
+
 def test_evaluate_routeaware_wrapper_defaults_to_randomized_geometry_report(monkeypatch):
     evaluate_wrapper = importlib.import_module("scripts.evaluate_mappo_routeaware")
     fake_checkpoint = ROOT / "logs" / "cleanrl_mappo" / "roundabout2npc_routeaware_demo" / "checkpoints" / "latest.pt"
     monkeypatch.setattr(evaluate_wrapper, "SCRIPT_SCENE_KEY", "roundabout2npc")
     monkeypatch.setattr(evaluate_wrapper, "SCRIPT_CHECKPOINT_PATH", str(fake_checkpoint))
     monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EVAL_PROFILE_KEY", "paper_report")
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EVALUATION_POLICY", "mappo")
+    monkeypatch.setattr(evaluate_wrapper, "SCRIPT_DIAGNOSTIC_CONDITION_KEY", None)
     monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EVAL_OVERRIDES", {})
     monkeypatch.setattr(evaluate_wrapper, "SCRIPT_EXTRA_ARGS", [])
 

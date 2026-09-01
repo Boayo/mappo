@@ -83,13 +83,51 @@ else:
     )
     from ..utils.io_utils import resolve_latest_nonempty_checkpoint, select_device
 EGO_LOW_SPEED_THRESHOLD = 5.0
-EVALUATION_MAX_EPISODE_STEPS = 200
+EVALUATION_MAX_EPISODE_STEPS = 100
 AEB_CONTROL = (-1.0, 0.0)
 AKD_LONG_DECEL_THRESHOLD = 3.0
 AKD_YAW_RATE_THRESHOLD = 0.35
 AKD_EPISODE_THRESHOLD = 0.10
 ROLE_WINDOW_SECONDS = 2.5
 HEAVY_VEHICLE_TYPES = frozenset({'carlacola', 'firetruck'})
+SUPPORTED_EVALUATION_POLICIES = (
+    'mappo',
+    'random_strategy',
+    'optimal_strategy',
+)
+
+
+def normalize_evaluation_policy(value: str) -> str:
+    normalized = str(value).strip().lower()
+    if normalized not in SUPPORTED_EVALUATION_POLICIES:
+        raise ValueError(
+            'unsupported evaluation policy {!r}; expected one of {}'.format(
+                value,
+                ', '.join(SUPPORTED_EVALUATION_POLICIES),
+            )
+        )
+    return normalized
+
+
+def random_strategy_action(
+    seed: int,
+    episode: int,
+    step: int,
+    agent_id: str,
+) -> np.ndarray:
+    """Return one deterministic AMACollision-style random [forward, steer]."""
+    rng = random.Random(
+        'random-strategy:{}:{}:{}:{}'.format(
+            int(seed),
+            int(episode),
+            int(step),
+            str(agent_id),
+        )
+    )
+    return np.asarray(
+        [rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0)],
+        dtype=np.float32,
+    )
 
 
 def parse_evaluation_agent_blueprint(value: str) -> Tuple[str, str]:
@@ -150,6 +188,25 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description='Evaluate the continuous macro-action MAPPO checkpoint')
     parser.add_argument('checkpoint', nargs='?', default=None, help='Path to a saved MAPPO checkpoint; defaults to the newest latest.pt under logs/cleanrl_mappo')
     parser.add_argument('--episodes', type=int, default=200)
+    parser.add_argument(
+        '--evaluation-policy',
+        type=normalize_evaluation_policy,
+        choices=SUPPORTED_EVALUATION_POLICIES,
+        default='mappo',
+        help='NPC action provider used during evaluation.',
+    )
+    parser.add_argument(
+        '--evaluation-max-episode-steps',
+        type=int,
+        default=EVALUATION_MAX_EPISODE_STEPS,
+        help='Evaluation-only episode horizon; training checkpoints are unchanged.',
+    )
+    parser.add_argument(
+        '--random-strategy-seed',
+        type=int,
+        default=1,
+        help='Deterministic per-episode/per-step action seed for random_strategy.',
+    )
     parser.add_argument('--output-dir', type=str, default=None)
     parser.add_argument('--device', type=str, default='auto', choices=['auto', 'cpu', 'cuda'])
     parser.add_argument('--npc-reward-version', type=str, choices=SUPPORTED_NPC_REWARD_VERSIONS, default=None)
@@ -385,9 +442,18 @@ def _stack_planner_refs(source: Dict[str, Dict[str, Any]], controlled_agents: Se
 def _default_output_dir(
     checkpoint_path: str,
     evaluation_vehicle_blueprints: Optional[Mapping[str, str]] = None,
+    evaluation_policy: str = 'mappo',
+    evaluation_max_episode_steps: int = EVALUATION_MAX_EPISODE_STEPS,
 ) -> Path:
     checkpoint = Path(checkpoint_path).resolve()
     root = checkpoint.parent.parent / 'evaluation'
+    policy = normalize_evaluation_policy(evaluation_policy)
+    if policy != 'mappo':
+        return (
+            root
+            / 'comparison_{}step'.format(int(evaluation_max_episode_steps))
+            / policy
+        )
     mapping = dict(evaluation_vehicle_blueprints or {})
     if not mapping:
         return root
@@ -636,6 +702,8 @@ def _evaluation_state_signature(
     greedy: bool,
     terminate_on_collision_to_ego: bool,
     jitter_config: Dict[str, Any],
+    evaluation_policy: str = 'mappo',
+    random_strategy_seed: int = 1,
     force_eval_tesla_target_speed_mps: Optional[float] = None,
     force_eval_center_candidate: bool = False,
     evaluation_vehicle_blueprints: Optional[Mapping[str, str]] = None,
@@ -648,6 +716,8 @@ def _evaluation_state_signature(
     return {
         'checkpoint': str(Path(checkpoint_path).expanduser()),
         'controlled_agents': list(controlled_agents),
+        'evaluation_policy': normalize_evaluation_policy(evaluation_policy),
+        'random_strategy_seed': int(random_strategy_seed),
         'mode': 'greedy' if greedy else 'stochastic',
         'terminate_on_collision_to_ego': bool(terminate_on_collision_to_ego),
         'eval_start_jitter': dict(jitter_config),
@@ -1254,9 +1324,28 @@ def evaluate(
     target_speed_launch_compensation_enabled: Optional[bool] = None,
     target_speed_max_accel_mps2: Optional[float] = None,
     target_speed_uncapped_accel: bool = False,
+    evaluation_policy: str = 'mappo',
+    evaluation_max_episode_steps: int = EVALUATION_MAX_EPISODE_STEPS,
+    random_strategy_seed: int = 1,
 ) -> None:
+    evaluation_policy = normalize_evaluation_policy(evaluation_policy)
+    evaluation_max_episode_steps = int(evaluation_max_episode_steps)
+    if evaluation_max_episode_steps < 1:
+        raise ValueError('--evaluation-max-episode-steps must be positive')
+    if evaluation_policy != 'mappo' and (
+        force_eval_tesla_target_speed_mps is not None
+        or force_eval_center_candidate
+        or target_speed_launch_compensation_enabled is not None
+        or target_speed_max_accel_mps2 is not None
+        or target_speed_uncapped_accel
+    ):
+        raise ValueError(
+            'MAPPO-only routing/target-speed diagnostics cannot be combined with '
+            '--evaluation-policy={}'.format(evaluation_policy)
+        )
     resolved_checkpoint = checkpoint_path or _resolve_latest_checkpoint()
-    device = select_device(device_arg)
+    requested_device = select_device(device_arg)
+    device = requested_device if evaluation_policy == 'mappo' else torch.device('cpu')
     requested_per_agent_blueprints = normalize_evaluation_agent_blueprints(
         evaluation_agent_blueprints
     )
@@ -1271,7 +1360,12 @@ def evaluate(
     output_root = (
         Path(output_dir)
         if output_dir
-        else _default_output_dir(resolved_checkpoint, output_condition)
+        else _default_output_dir(
+            resolved_checkpoint,
+            output_condition,
+            evaluation_policy,
+            evaluation_max_episode_steps,
+        )
     )
     output_root.mkdir(parents=True, exist_ok=True)
     episode_csv = output_root / 'eval_episode_metrics.csv'
@@ -1291,9 +1385,13 @@ def evaluate(
             'checkpoint': resolved_checkpoint,
             'output_dir': str(output_root),
             'episodes': int(episodes),
-            'evaluation_max_episode_steps': EVALUATION_MAX_EPISODE_STEPS,
+            'evaluation_policy': evaluation_policy,
+            'random_strategy_seed': int(random_strategy_seed),
+            'evaluation_max_episode_steps': evaluation_max_episode_steps,
             'mode': 'greedy' if greedy else 'stochastic',
             'device': str(device),
+            'requested_device': str(requested_device),
+            'model_loaded': evaluation_policy == 'mappo',
             'eval_start_jitter': dict(jitter_config),
             'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
             'force_eval_center_candidate': bool(force_eval_center_candidate),
@@ -1431,10 +1529,12 @@ def evaluate(
         )
     )
     print(
-        'evaluation protocol: episodes={} mode={} terminate_on_collision_to_ego={} '
-        'start_jitter={} resume_evaluation={}'.format(
+        'evaluation protocol: policy={} episodes={} mode={} max_steps={} '
+        'terminate_on_collision_to_ego={} start_jitter={} resume_evaluation={}'.format(
+            evaluation_policy,
             int(episodes),
             'greedy' if greedy else 'stochastic',
+            evaluation_max_episode_steps,
             bool(terminate_on_collision_to_ego),
             bool(jitter_config['enabled']),
             bool(resume_evaluation),
@@ -1473,13 +1573,15 @@ def evaluate(
         greedy,
         terminate_on_collision_to_ego,
         jitter_config,
+        evaluation_policy,
+        random_strategy_seed,
         force_eval_tesla_target_speed_mps,
         force_eval_center_candidate,
         evaluation_vehicle_blueprints,
         vehicle_dynamics_manifest_sha256,
         critic_dynamics_manifest_sha256,
         bootstrap_config.target_speed_launch_compensation_enabled,
-        EVALUATION_MAX_EPISODE_STEPS,
+        evaluation_max_episode_steps,
         bootstrap_config.target_speed_max_accel_mps2,
     )
     recovery_state: Optional[Dict[str, Any]] = None
@@ -1516,9 +1618,13 @@ def evaluate(
             'output_dir': str(output_root),
             'episodes': int(episodes),
             'episodes_completed': completed_episodes,
-            'evaluation_max_episode_steps': EVALUATION_MAX_EPISODE_STEPS,
+            'evaluation_policy': evaluation_policy,
+            'random_strategy_seed': int(random_strategy_seed),
+            'evaluation_max_episode_steps': evaluation_max_episode_steps,
             'mode': 'greedy' if greedy else 'stochastic',
             'device': str(device),
+            'requested_device': str(requested_device),
+            'model_loaded': evaluation_policy == 'mappo',
             'eval_start_jitter': dict(jitter_config),
             'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
             'force_eval_center_candidate': bool(force_eval_center_candidate),
@@ -1549,10 +1655,11 @@ def evaluate(
             raise RuntimeError(
                 'eval start jitter was requested, but the environment does not support configure_eval_start_jitter().'
             )
-        if _uses_backend_route_follower(bootstrap_config):
+        env.configure_evaluation_policy(evaluation_policy)
+        if evaluation_policy == 'mappo' and _uses_backend_route_follower(bootstrap_config):
             env.apply_route_control_mode_override()
         initial_obs_dict, initial_meta = env.reset()
-        _set_evaluation_episode_limit(env)
+        _set_evaluation_episode_limit(env, evaluation_max_episode_steps)
         actual_vehicle_blueprints = _active_vehicle_blueprints(
             env,
             bootstrap_config.controlled_agents,
@@ -1580,9 +1687,13 @@ def evaluate(
                 'output_dir': str(output_root),
                 'episodes': int(episodes),
                 'episodes_completed': completed_episodes,
-                'evaluation_max_episode_steps': EVALUATION_MAX_EPISODE_STEPS,
+                'evaluation_policy': evaluation_policy,
+                'random_strategy_seed': int(random_strategy_seed),
+                'evaluation_max_episode_steps': evaluation_max_episode_steps,
                 'mode': 'greedy' if greedy else 'stochastic',
                 'device': str(device),
+                'requested_device': str(requested_device),
+                'model_loaded': evaluation_policy == 'mappo',
                 'eval_start_jitter': dict(jitter_config),
                 'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
                 'force_eval_center_candidate': bool(force_eval_center_candidate),
@@ -1613,22 +1724,27 @@ def evaluate(
                     'runtime={}'.format(jitter_config, runtime_jitter_config)
                 )
         controlled_agents = list(bootstrap_config.controlled_agents)
-        actor_obs = _stack_agent_tensors(initial_obs_dict, controlled_agents, device)
-        critic_obs = _stack_agent_tensors(initial_meta['critic_obs'], controlled_agents, device)
-        actor_images = None if initial_meta.get('image_obs') is None else _stack_agent_tensors(initial_meta['image_obs'], controlled_agents, device)
-        image_channels = 0 if actor_images is None else int(actor_images.shape[2])
-        image_height = 0 if actor_images is None else int(actor_images.shape[3])
-        image_width = 0 if actor_images is None else int(actor_images.shape[4])
-        model, config = load_model_and_config(
-            checkpoint_path=resolved_checkpoint,
-            actor_obs_dim=actor_obs.shape[-1],
-            critic_obs_dim=critic_obs.shape[-1],
-            image_channels=image_channels,
-            image_height=image_height,
-            image_width=image_width,
-            device=device,
-        )
-        _sync_runtime_config_from_bootstrap(config, bootstrap_config)
+        model: Optional[MAPPOPolicyValueNet]
+        if evaluation_policy == 'mappo':
+            actor_obs = _stack_agent_tensors(initial_obs_dict, controlled_agents, device)
+            critic_obs = _stack_agent_tensors(initial_meta['critic_obs'], controlled_agents, device)
+            actor_images = None if initial_meta.get('image_obs') is None else _stack_agent_tensors(initial_meta['image_obs'], controlled_agents, device)
+            image_channels = 0 if actor_images is None else int(actor_images.shape[2])
+            image_height = 0 if actor_images is None else int(actor_images.shape[3])
+            image_width = 0 if actor_images is None else int(actor_images.shape[4])
+            model, config = load_model_and_config(
+                checkpoint_path=resolved_checkpoint,
+                actor_obs_dim=actor_obs.shape[-1],
+                critic_obs_dim=critic_obs.shape[-1],
+                image_channels=image_channels,
+                image_height=image_height,
+                image_width=image_width,
+                device=device,
+            )
+            _sync_runtime_config_from_bootstrap(config, bootstrap_config)
+        else:
+            model = None
+            config = bootstrap_config
         if npc_reward_version is not None:
             config.npc_reward_version = npc_reward_version
         if image_encoder_variant is not None:
@@ -1684,59 +1800,65 @@ def evaluate(
             env._family_vocab = env._build_family_vocab()
         if hasattr(env, '_max_env_steps'):
             env._max_env_steps = config.max_episode_steps
-        _set_evaluation_episode_limit(env)
-        if _uses_backend_route_follower(config):
+        _set_evaluation_episode_limit(env, evaluation_max_episode_steps)
+        if evaluation_policy == 'mappo' and _uses_backend_route_follower(config):
             env.apply_route_control_mode_override()
-        _print_target_speed_sanity(config)
+        if evaluation_policy == 'mappo':
+            _print_target_speed_sanity(config)
 
-        planner_residual_steer_span = (
-            config.rl_steer_residual_span
-            if _uses_backend_route_follower(config)
-            else config.planner_residual_steer_span
-        )
-        candidate_base_target_speed, candidate_base_target_speed_overrides = _candidate_speed_base_settings(config)
-        generator = RouteAwareCandidateGenerator(
-            agent_specs=config.agent_specs(),
-            num_candidates=config.num_candidates,
-            horizon=config.candidate_horizon,
-            dt=config.fixed_delta_seconds,
-            steer_offset_span=config.steer_offset_span,
-            speed_offset_span=config.speed_offset_span,
-            base_target_speed=candidate_base_target_speed,
-            low_speed_threshold=config.low_speed_threshold,
-            min_lookahead_distance=config.min_lookahead_distance,
-            max_lookahead_distance=config.max_lookahead_distance,
-            mix_speed_start=config.mix_speed_start,
-            mix_speed_full=config.mix_speed_full,
-            mix_dist_start=config.mix_dist_start,
-            mix_dist_full=config.mix_dist_full,
-            los_guard_max=config.los_guard_max,
-            device=device,
-            planner_anchor_mix=config.planner_anchor_mix,
-            planner_steer_mode=config.planner_steer_mode,
-            planner_residual_steer_span=planner_residual_steer_span,
-            planner_launch_steer_limit=config.planner_launch_steer_limit,
-            planner_launch_steer_limit_speed=config.planner_launch_steer_limit_speed,
-            selected_steer_feedforward_weight=config.selected_steer_feedforward_weight,
-            base_target_speed_overrides=candidate_base_target_speed_overrides,
-            route_tracking_min_lookahead=config.route_tracking_min_lookahead,
-            route_tracking_speed_lookahead_gain=config.route_tracking_speed_lookahead_gain,
-            route_tracking_fallback_to_planner=config.route_tracking_fallback_to_planner,
-            route_candidate_in_loop=config.route_candidate_in_loop,
-            route_control_mode=config.route_control_mode,
-            speed_residual_span=config.rl_speed_residual_span,
-            target_speed_min_mps=config.target_speed_min_mps,
-            target_speed_max_overrides=config.target_speed_max_overrides(),
-            target_speed_max_accel_mps2=config.target_speed_max_accel_mps2,
-        )
-        generator.reset_anchor_state()
-        router = RouteAwareDynamicsRouter(config=config, device=device)
-        eval_router_temperature = config.router_eval_temperature()
-        visual_feature_cache = (
-            FrozenVisualFeatureCache(model)
-            if config.frozen_resnet_feature_cache
-            else None
-        )
+        generator: Optional[RouteAwareCandidateGenerator] = None
+        router: Optional[RouteAwareDynamicsRouter] = None
+        eval_router_temperature: Optional[float] = None
+        visual_feature_cache: Optional[FrozenVisualFeatureCache] = None
+        if evaluation_policy == 'mappo':
+            planner_residual_steer_span = (
+                config.rl_steer_residual_span
+                if _uses_backend_route_follower(config)
+                else config.planner_residual_steer_span
+            )
+            candidate_base_target_speed, candidate_base_target_speed_overrides = _candidate_speed_base_settings(config)
+            generator = RouteAwareCandidateGenerator(
+                agent_specs=config.agent_specs(),
+                num_candidates=config.num_candidates,
+                horizon=config.candidate_horizon,
+                dt=config.fixed_delta_seconds,
+                steer_offset_span=config.steer_offset_span,
+                speed_offset_span=config.speed_offset_span,
+                base_target_speed=candidate_base_target_speed,
+                low_speed_threshold=config.low_speed_threshold,
+                min_lookahead_distance=config.min_lookahead_distance,
+                max_lookahead_distance=config.max_lookahead_distance,
+                mix_speed_start=config.mix_speed_start,
+                mix_speed_full=config.mix_speed_full,
+                mix_dist_start=config.mix_dist_start,
+                mix_dist_full=config.mix_dist_full,
+                los_guard_max=config.los_guard_max,
+                device=device,
+                planner_anchor_mix=config.planner_anchor_mix,
+                planner_steer_mode=config.planner_steer_mode,
+                planner_residual_steer_span=planner_residual_steer_span,
+                planner_launch_steer_limit=config.planner_launch_steer_limit,
+                planner_launch_steer_limit_speed=config.planner_launch_steer_limit_speed,
+                selected_steer_feedforward_weight=config.selected_steer_feedforward_weight,
+                base_target_speed_overrides=candidate_base_target_speed_overrides,
+                route_tracking_min_lookahead=config.route_tracking_min_lookahead,
+                route_tracking_speed_lookahead_gain=config.route_tracking_speed_lookahead_gain,
+                route_tracking_fallback_to_planner=config.route_tracking_fallback_to_planner,
+                route_candidate_in_loop=config.route_candidate_in_loop,
+                route_control_mode=config.route_control_mode,
+                speed_residual_span=config.rl_speed_residual_span,
+                target_speed_min_mps=config.target_speed_min_mps,
+                target_speed_max_overrides=config.target_speed_max_overrides(),
+                target_speed_max_accel_mps2=config.target_speed_max_accel_mps2,
+            )
+            generator.reset_anchor_state()
+            router = RouteAwareDynamicsRouter(config=config, device=device)
+            eval_router_temperature = config.router_eval_temperature()
+            visual_feature_cache = (
+                FrozenVisualFeatureCache(model)
+                if config.frozen_resnet_feature_cache and model is not None
+                else None
+            )
 
         episode_rows: List[Dict[str, Any]] = (
             list(recovery_state.get('episode_rows', [])) if recovery_state is not None else []
@@ -1846,8 +1968,9 @@ def evaluate(
                 obs_dict, meta = initial_obs_dict, initial_meta
             else:
                 obs_dict, meta = env.reset()
-                _set_evaluation_episode_limit(env)
-            generator.reset_anchor_state()
+                _set_evaluation_episode_limit(env, evaluation_max_episode_steps)
+            if generator is not None:
+                generator.reset_anchor_state()
             episode_t_max = int(getattr(env, '_max_env_steps', config.max_episode_steps))
             total_rewards: Dict[str, float] = {agent_id: 0.0 for agent_id in config.controlled_agents}
             actor_total_rewards: Dict[str, float] = {actor_id: 0.0 for actor_id in metric_actor_ids}
@@ -1920,91 +2043,131 @@ def evaluate(
             if visual_feature_cache is not None:
                 visual_feature_cache.clear()
             while not done:
-                actor_obs = _stack_agent_tensors(obs_dict, config.controlled_agents, device)
-                critic_obs = _stack_agent_tensors(meta['critic_obs'], config.controlled_agents, device)
-                actor_images = None if meta.get('image_obs') is None else _stack_agent_tensors(meta['image_obs'], config.controlled_agents, device)
-                if visual_feature_cache is not None and episode_visual_features is None:
-                    if actor_images is None:
-                        raise RuntimeError("Frozen ResNet feature cache requires image observations")
-                    episode_visual_features = visual_feature_cache.initialize(actor_images)
                 state_tensor = _stack_agent_tensors(meta['state_dict'], config.controlled_agents, device)
-                critic_motion_tensor = _stack_agent_tensors(
-                    meta['critic_motion_dict'], config.controlled_agents, device
-                )
-                planner_refs = _stack_planner_refs(meta.get('planner_ref_dict', {}), config.controlled_agents, device)
-                with torch.no_grad():
-                    if greedy:
-                        actions, _, _, _, mean_actions, _ = model.get_action_and_value(actor_obs, critic_obs, actor_image_obs=(None if episode_visual_features is not None else actor_images), critic_image_obs=(None if episode_visual_features is not None else actor_images), visual_features=episode_visual_features)
-                        actions = model.squash_action(mean_actions)
-                    else:
-                        actions, _, _, _, _, _ = model.get_action_and_value(actor_obs, critic_obs, actor_image_obs=(None if episode_visual_features is not None else actor_images), critic_image_obs=(None if episode_visual_features is not None else actor_images), visual_features=episode_visual_features)
-                    effective_actions = build_route_effective_actions(config, state_tensor, actions, planner_refs)
-                    center_backend_actions = (
-                        build_backend_route_residual_actions(config, actions)
-                        if _uses_backend_route_follower(config)
-                        else actions
+                routing = None
+                execution_routing = None
+                if evaluation_policy == 'mappo':
+                    if model is None or generator is None or router is None:
+                        raise RuntimeError('MAPPO evaluation components were not initialized')
+                    actor_obs = _stack_agent_tensors(obs_dict, config.controlled_agents, device)
+                    critic_obs = _stack_agent_tensors(meta['critic_obs'], config.controlled_agents, device)
+                    actor_images = None if meta.get('image_obs') is None else _stack_agent_tensors(meta['image_obs'], config.controlled_agents, device)
+                    if visual_feature_cache is not None and episode_visual_features is None:
+                        if actor_images is None:
+                            raise RuntimeError("Frozen ResNet feature cache requires image observations")
+                        episode_visual_features = visual_feature_cache.initialize(actor_images)
+                    critic_motion_tensor = _stack_agent_tensors(
+                        meta['critic_motion_dict'], config.controlled_agents, device
                     )
-                    candidate_batch = generator.generate(
-                        state_tensor,
-                        effective_actions,
-                        planner_refs=planner_refs,
-                        backend_actions=center_backend_actions,
-                    )
-                    routing = router.evaluate(
-                        candidate_batch.candidate_obs4,
-                        candidate_batch.valid_step_mask,
-                        sample=not greedy and config.router_resample,
-                        temperature=eval_router_temperature,
-                        planner_refs=planner_refs,
-                        current_states=state_tensor,
-                        current_motion=critic_motion_tensor,
-                        candidate_states=candidate_batch.candidate_states,
-                        candidate_waypoints=candidate_batch.candidate_waypoints,
-                        candidate_steers=getattr(candidate_batch, "candidate_steers", None),
-                        anchor_steers=getattr(candidate_batch, "anchor_steers", None),
-                        candidate_backend_actions=getattr(candidate_batch, "candidate_backend_actions", None),
-                        center_backend_actions=center_backend_actions,
-                        candidate_target_speeds=getattr(candidate_batch, "candidate_target_speeds", None),
-                    )
-                    execution_routing = _routing_for_evaluation_execution(
-                        routing,
-                        force_eval_center_candidate,
-                    )
-                    control_selection = select_routeaware_controls(
-                        config,
-                        generator,
-                        state_tensor,
-                        candidate_batch,
-                        execution_routing,
-                        effective_actions=effective_actions,
-                        center_backend_actions=center_backend_actions,
-                        planner_refs=planner_refs,
-                    )
-                    controls = control_selection.env_controls
-                    controls = _force_eval_tesla_target_speed(
-                        config,
-                        state_tensor,
-                        controls,
-                        force_eval_tesla_target_speed_mps,
-                    )
-                    selected_target_speeds = _selected_target_speeds_for_diagnostics(
-                        config,
-                        candidate_batch,
-                        execution_routing,
-                        control_selection.selected_backend_actions,
-                    )
-                    target_speed_diagnostics = None
-                    if selected_target_speeds is not None:
-                        target_speed_diagnostics = target_speed_control_diagnostics(
-                            config,
-                            torch.clamp(state_tensor[..., 3], min=0.0),
-                            selected_target_speeds,
+                    planner_refs = _stack_planner_refs(meta.get('planner_ref_dict', {}), config.controlled_agents, device)
+                    with torch.no_grad():
+                        if greedy:
+                            actions, _, _, _, mean_actions, _ = model.get_action_and_value(actor_obs, critic_obs, actor_image_obs=(None if episode_visual_features is not None else actor_images), critic_image_obs=(None if episode_visual_features is not None else actor_images), visual_features=episode_visual_features)
+                            actions = model.squash_action(mean_actions)
+                        else:
+                            actions, _, _, _, _, _ = model.get_action_and_value(actor_obs, critic_obs, actor_image_obs=(None if episode_visual_features is not None else actor_images), critic_image_obs=(None if episode_visual_features is not None else actor_images), visual_features=episode_visual_features)
+                        effective_actions = build_route_effective_actions(config, state_tensor, actions, planner_refs)
+                        center_backend_actions = (
+                            build_backend_route_residual_actions(config, actions)
+                            if _uses_backend_route_follower(config)
+                            else actions
                         )
+                        candidate_batch = generator.generate(
+                            state_tensor,
+                            effective_actions,
+                            planner_refs=planner_refs,
+                            backend_actions=center_backend_actions,
+                        )
+                        routing = router.evaluate(
+                            candidate_batch.candidate_obs4,
+                            candidate_batch.valid_step_mask,
+                            sample=not greedy and config.router_resample,
+                            temperature=eval_router_temperature,
+                            planner_refs=planner_refs,
+                            current_states=state_tensor,
+                            current_motion=critic_motion_tensor,
+                            candidate_states=candidate_batch.candidate_states,
+                            candidate_waypoints=candidate_batch.candidate_waypoints,
+                            candidate_steers=getattr(candidate_batch, "candidate_steers", None),
+                            anchor_steers=getattr(candidate_batch, "anchor_steers", None),
+                            candidate_backend_actions=getattr(candidate_batch, "candidate_backend_actions", None),
+                            center_backend_actions=center_backend_actions,
+                            candidate_target_speeds=getattr(candidate_batch, "candidate_target_speeds", None),
+                        )
+                        execution_routing = _routing_for_evaluation_execution(
+                            routing,
+                            force_eval_center_candidate,
+                        )
+                        control_selection = select_routeaware_controls(
+                            config,
+                            generator,
+                            state_tensor,
+                            candidate_batch,
+                            execution_routing,
+                            effective_actions=effective_actions,
+                            center_backend_actions=center_backend_actions,
+                            planner_refs=planner_refs,
+                        )
+                        controls = control_selection.env_controls
+                        controls = _force_eval_tesla_target_speed(
+                            config,
+                            state_tensor,
+                            controls,
+                            force_eval_tesla_target_speed_mps,
+                        )
+                        selected_target_speeds = _selected_target_speeds_for_diagnostics(
+                            config,
+                            candidate_batch,
+                            execution_routing,
+                            control_selection.selected_backend_actions,
+                        )
+                        target_speed_diagnostics = None
+                        if selected_target_speeds is not None:
+                            target_speed_diagnostics = target_speed_control_diagnostics(
+                                config,
+                                torch.clamp(state_tensor[..., 3], min=0.0),
+                                selected_target_speeds,
+                            )
+                    selected_backend_actions = control_selection.selected_backend_actions
+                else:
+                    if evaluation_policy == 'random_strategy':
+                        baseline_actions = [
+                            random_strategy_action(
+                                random_strategy_seed,
+                                episode,
+                                step_count,
+                                agent_id,
+                            )
+                            for agent_id in config.controlled_agents
+                        ]
+                    else:
+                        # The raw environment ignores these neutral actions after
+                        # evaluation-only LocalPlanner control is enabled.
+                        baseline_actions = [
+                            np.zeros(2, dtype=np.float32)
+                            for _ in config.controlled_agents
+                        ]
+                    controls = torch.as_tensor(
+                        np.asarray(baseline_actions),
+                        dtype=torch.float32,
+                        device=device,
+                    ).unsqueeze(0)
+                    actions = controls
+                    selected_backend_actions = controls
+                    selected_target_speeds = None
+                    target_speed_diagnostics = None
+
                 step_control_diagnostics = {
                     agent_id: {
-                        'actor_speed_action': float(actions[0, index, 0].item()),
-                        'selected_speed_action': float(
-                            control_selection.selected_backend_actions[0, index, 0].item()
+                        'actor_speed_action': (
+                            float(actions[0, index, 0].item())
+                            if evaluation_policy != 'optimal_strategy'
+                            else float('nan')
+                        ),
+                        'selected_speed_action': (
+                            float(selected_backend_actions[0, index, 0].item())
+                            if evaluation_policy != 'optimal_strategy'
+                            else float('nan')
                         ),
                         'selected_target_speed_mps': (
                             None
@@ -2226,29 +2389,30 @@ def evaluate(
                         # summing the same events again at every environment step.
                         offroad_count[agent_id] = float(info.get('intersection_offroad', 0.0))
                         otherlane_count[agent_id] = float(info.get('intersection_otherlane', 0.0))
-                        route_score_trace[agent_id].append(float(routing.selected_route_score[0, index].item()))
-                        risk_route_score_trace[agent_id].append(
-                            float(routing.selected_risk_route_score[0, index].item())
-                        )
-                        all_blocked_trace[agent_id].append(float(routing.all_blocked[0, index].item()))
-                        blocked_candidate_rate_trace[agent_id].append(
-                            float(1.0 - routing.safe_candidate_count[0, index].item() / float(config.num_candidates))
-                        )
-                        safe_count_trace[agent_id].append(float(routing.safe_candidate_count[0, index].item()))
-                        feasible_count = float(routing.route_feasible_mask[0, index].sum().item())
-                        infeasible_candidate_rate_trace[agent_id].append(
-                            1.0 - feasible_count / float(config.num_candidates)
-                        )
-                        selected_index = int(routing.selected_candidate_idx[0, index].item())
-                        execution_index = int(
-                            execution_routing.selected_candidate_idx[0, index].item()
-                        )
-                        router_center_disagreement_trace[agent_id].append(
-                            float(selected_index != execution_index)
-                        )
-                        selected_candidate_feasible_trace[agent_id].append(
-                            float(routing.route_feasible_mask[0, index, selected_index].item())
-                        )
+                        if routing is not None and execution_routing is not None:
+                            route_score_trace[agent_id].append(float(routing.selected_route_score[0, index].item()))
+                            risk_route_score_trace[agent_id].append(
+                                float(routing.selected_risk_route_score[0, index].item())
+                            )
+                            all_blocked_trace[agent_id].append(float(routing.all_blocked[0, index].item()))
+                            blocked_candidate_rate_trace[agent_id].append(
+                                float(1.0 - routing.safe_candidate_count[0, index].item() / float(config.num_candidates))
+                            )
+                            safe_count_trace[agent_id].append(float(routing.safe_candidate_count[0, index].item()))
+                            feasible_count = float(routing.route_feasible_mask[0, index].sum().item())
+                            infeasible_candidate_rate_trace[agent_id].append(
+                                1.0 - feasible_count / float(config.num_candidates)
+                            )
+                            selected_index = int(routing.selected_candidate_idx[0, index].item())
+                            execution_index = int(
+                                execution_routing.selected_candidate_idx[0, index].item()
+                            )
+                            router_center_disagreement_trace[agent_id].append(
+                                float(selected_index != execution_index)
+                            )
+                            selected_candidate_feasible_trace[agent_id].append(
+                                float(routing.route_feasible_mask[0, index, selected_index].item())
+                            )
                         red_light_motion_count[agent_id] += float(info.get('red_crossing_event', 0.0) or 0.0)
                         if ego_info:
                             min_ttc[agent_id] = min(
@@ -2498,6 +2662,7 @@ def evaluate(
             row: Dict[str, Any] = {
                 'episode': episode,
                 'checkpoint': resolved_checkpoint,
+                'evaluation_policy': evaluation_policy,
                 'npc_reward_version': config.npc_reward_version,
                 'image_encoder_variant': config.image_encoder_variant,
                 'frame_stack': config.frame_stack,
@@ -2634,14 +2799,14 @@ def evaluate(
                 row[f'{agent_id}_mean_distance_to_ego'] = mean(distance_trace[agent_id])
                 row[f'{agent_id}_mean_distance_to_ego_m'] = mean(distance_trace[agent_id])
                 row[f'{agent_id}_min_distance_to_ego_m'] = min(distance_trace[agent_id]) if distance_trace[agent_id] else None
-                row[f'{agent_id}_mean_route_score'] = mean(route_score_trace[agent_id])
-                row[f'{agent_id}_mean_risk_route_score'] = mean(risk_route_score_trace[agent_id])
-                row[f'{agent_id}_all_blocked_rate'] = mean(all_blocked_trace[agent_id])
-                row[f'{agent_id}_blocked_candidate_rate'] = mean(blocked_candidate_rate_trace[agent_id])
-                row[f'{agent_id}_safe_count_mean'] = mean(safe_count_trace[agent_id])
-                row[f'{agent_id}_infeasible_candidate_rate'] = mean(infeasible_candidate_rate_trace[agent_id])
-                row[f'{agent_id}_selected_candidate_feasible_rate'] = mean(selected_candidate_feasible_trace[agent_id])
-                row[f'{agent_id}_router_center_disagreement_rate'] = mean(
+                row[f'{agent_id}_mean_route_score'] = _mean_or_none(route_score_trace[agent_id])
+                row[f'{agent_id}_mean_risk_route_score'] = _mean_or_none(risk_route_score_trace[agent_id])
+                row[f'{agent_id}_all_blocked_rate'] = _mean_or_none(all_blocked_trace[agent_id])
+                row[f'{agent_id}_blocked_candidate_rate'] = _mean_or_none(blocked_candidate_rate_trace[agent_id])
+                row[f'{agent_id}_safe_count_mean'] = _mean_or_none(safe_count_trace[agent_id])
+                row[f'{agent_id}_infeasible_candidate_rate'] = _mean_or_none(infeasible_candidate_rate_trace[agent_id])
+                row[f'{agent_id}_selected_candidate_feasible_rate'] = _mean_or_none(selected_candidate_feasible_trace[agent_id])
+                row[f'{agent_id}_router_center_disagreement_rate'] = _mean_or_none(
                     router_center_disagreement_trace[agent_id]
                 )
                 row[f'{agent_id}_red_light_motion_count'] = red_light_motion_count[agent_id]
@@ -2744,15 +2909,15 @@ def evaluate(
                 agent_stats[agent_id].setdefault('min_distance_to_ego_m', []).append(
                     min(distance_trace[agent_id]) if distance_trace[agent_id] else None
                 )
-                agent_stats[agent_id]['route_score'].append(mean(route_score_trace[agent_id]))
-                agent_stats[agent_id].setdefault('risk_route_score', []).append(mean(risk_route_score_trace[agent_id]))
-                agent_stats[agent_id]['all_blocked'].append(mean(all_blocked_trace[agent_id]))
-                agent_stats[agent_id].setdefault('blocked_candidate_rate', []).append(mean(blocked_candidate_rate_trace[agent_id]))
-                agent_stats[agent_id].setdefault('safe_count_mean', []).append(mean(safe_count_trace[agent_id]))
-                agent_stats[agent_id].setdefault('infeasible_candidate_rate', []).append(mean(infeasible_candidate_rate_trace[agent_id]))
-                agent_stats[agent_id].setdefault('selected_candidate_feasible_rate', []).append(mean(selected_candidate_feasible_trace[agent_id]))
+                agent_stats[agent_id]['route_score'].append(_mean_or_none(route_score_trace[agent_id]))
+                agent_stats[agent_id].setdefault('risk_route_score', []).append(_mean_or_none(risk_route_score_trace[agent_id]))
+                agent_stats[agent_id]['all_blocked'].append(_mean_or_none(all_blocked_trace[agent_id]))
+                agent_stats[agent_id].setdefault('blocked_candidate_rate', []).append(_mean_or_none(blocked_candidate_rate_trace[agent_id]))
+                agent_stats[agent_id].setdefault('safe_count_mean', []).append(_mean_or_none(safe_count_trace[agent_id]))
+                agent_stats[agent_id].setdefault('infeasible_candidate_rate', []).append(_mean_or_none(infeasible_candidate_rate_trace[agent_id]))
+                agent_stats[agent_id].setdefault('selected_candidate_feasible_rate', []).append(_mean_or_none(selected_candidate_feasible_trace[agent_id]))
                 agent_stats[agent_id].setdefault('router_center_disagreement_rate', []).append(
-                    mean(router_center_disagreement_trace[agent_id])
+                    _mean_or_none(router_center_disagreement_trace[agent_id])
                 )
                 agent_stats[agent_id].setdefault('red_light_motion_count', []).append(red_light_motion_count[agent_id])
                 agent_stats[agent_id].setdefault('min_ttc_s', []).append(min_ttc[agent_id])
@@ -2783,6 +2948,7 @@ def evaluate(
             paper_rows.append(
                 {
                     'episode': episode,
+                    'evaluation_policy': evaluation_policy,
                     'npc_reward_version': config.npc_reward_version,
                     'image_encoder_variant': config.image_encoder_variant,
                     'frame_stack': config.frame_stack,
@@ -2880,9 +3046,13 @@ def evaluate(
                     'output_dir': str(output_root),
                     'episodes': int(episodes),
                     'episodes_completed': len(episode_rows),
-                    'evaluation_max_episode_steps': EVALUATION_MAX_EPISODE_STEPS,
+                    'evaluation_policy': evaluation_policy,
+                    'random_strategy_seed': int(random_strategy_seed),
+                    'evaluation_max_episode_steps': evaluation_max_episode_steps,
                     'mode': 'greedy' if greedy else 'stochastic',
                     'device': str(device),
+                    'requested_device': str(requested_device),
+                    'model_loaded': evaluation_policy == 'mappo',
                     'eval_start_jitter': dict(jitter_config),
                     'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
                     'force_eval_center_candidate': bool(force_eval_center_candidate),
@@ -3042,6 +3212,8 @@ def evaluate(
         }
         summary: Dict[str, Any] = {
             'checkpoint': resolved_checkpoint,
+            'evaluation_policy': evaluation_policy,
+            'evaluation_max_episode_steps': evaluation_max_episode_steps,
             'npc_reward_version': config.npc_reward_version,
             'image_encoder_variant': config.image_encoder_variant,
             'frame_stack': config.frame_stack,
@@ -3202,23 +3374,28 @@ def evaluate(
                 agent_stats[agent_id].get('min_distance_to_ego_m', [])
             )
             summary[f'{agent_id}_std_distance_to_ego'] = std(agent_stats[agent_id]['mean_distance_to_ego'])
-            summary[f'{agent_id}_mean_route_score'] = mean(agent_stats[agent_id]['route_score'])
-            risk_route_array = np.asarray(agent_stats[agent_id]['risk_route_score'], dtype=np.float64)
-            summary[f'{agent_id}_mean_risk_route_score'] = mean(agent_stats[agent_id]['risk_route_score'])
+            summary[f'{agent_id}_mean_route_score'] = _mean_or_none(agent_stats[agent_id]['route_score'])
+            finite_risk_route_scores = [
+                float(value)
+                for value in agent_stats[agent_id]['risk_route_score']
+                if value is not None and np.isfinite(float(value))
+            ]
+            risk_route_array = np.asarray(finite_risk_route_scores, dtype=np.float64)
+            summary[f'{agent_id}_mean_risk_route_score'] = _mean_or_none(finite_risk_route_scores)
             if risk_route_array.size > 0:
                 summary[f'{agent_id}_risk_route_score_p10'] = float(np.quantile(risk_route_array, 0.10))
                 summary[f'{agent_id}_risk_route_score_p25'] = float(np.quantile(risk_route_array, 0.25))
                 summary[f'{agent_id}_risk_route_score_p50'] = float(np.quantile(risk_route_array, 0.50))
             else:
-                summary[f'{agent_id}_risk_route_score_p10'] = 0.0
-                summary[f'{agent_id}_risk_route_score_p25'] = 0.0
-                summary[f'{agent_id}_risk_route_score_p50'] = 0.0
-            summary[f'{agent_id}_all_blocked_rate'] = mean(agent_stats[agent_id]['all_blocked'])
-            summary[f'{agent_id}_blocked_candidate_rate'] = mean(agent_stats[agent_id]['blocked_candidate_rate'])
-            summary[f'{agent_id}_safe_count_mean'] = mean(agent_stats[agent_id]['safe_count_mean'])
-            summary[f'{agent_id}_infeasible_candidate_rate'] = mean(agent_stats[agent_id].get('infeasible_candidate_rate', []))
-            summary[f'{agent_id}_selected_candidate_feasible_rate'] = mean(agent_stats[agent_id].get('selected_candidate_feasible_rate', []))
-            summary[f'{agent_id}_router_center_disagreement_rate'] = mean(
+                summary[f'{agent_id}_risk_route_score_p10'] = None
+                summary[f'{agent_id}_risk_route_score_p25'] = None
+                summary[f'{agent_id}_risk_route_score_p50'] = None
+            summary[f'{agent_id}_all_blocked_rate'] = _mean_or_none(agent_stats[agent_id]['all_blocked'])
+            summary[f'{agent_id}_blocked_candidate_rate'] = _mean_or_none(agent_stats[agent_id]['blocked_candidate_rate'])
+            summary[f'{agent_id}_safe_count_mean'] = _mean_or_none(agent_stats[agent_id]['safe_count_mean'])
+            summary[f'{agent_id}_infeasible_candidate_rate'] = _mean_or_none(agent_stats[agent_id].get('infeasible_candidate_rate', []))
+            summary[f'{agent_id}_selected_candidate_feasible_rate'] = _mean_or_none(agent_stats[agent_id].get('selected_candidate_feasible_rate', []))
+            summary[f'{agent_id}_router_center_disagreement_rate'] = _mean_or_none(
                 agent_stats[agent_id].get('router_center_disagreement_rate', [])
             )
             summary[f'{agent_id}_mean_red_light_motion_count'] = mean(agent_stats[agent_id].get('red_light_motion_count', []))
@@ -3260,6 +3437,8 @@ def evaluate(
         )
         write_summary_csv(summary_csv, summary)
         paper_summary: Dict[str, Any] = {
+            'evaluation_policy': evaluation_policy,
+            'evaluation_max_episode_steps': evaluation_max_episode_steps,
             'npc_reward_version': config.npc_reward_version,
             'image_encoder_variant': config.image_encoder_variant,
             'frame_stack': config.frame_stack,
@@ -3336,9 +3515,13 @@ def evaluate(
                 'checkpoint': resolved_checkpoint,
                 'output_dir': str(output_root),
                 'episodes': int(episodes),
-                'evaluation_max_episode_steps': EVALUATION_MAX_EPISODE_STEPS,
+                'evaluation_policy': evaluation_policy,
+                'random_strategy_seed': int(random_strategy_seed),
+                'evaluation_max_episode_steps': evaluation_max_episode_steps,
                 'mode': 'greedy' if greedy else 'stochastic',
                 'device': str(device),
+                'requested_device': str(requested_device),
+                'model_loaded': evaluation_policy == 'mappo',
                 'eval_start_jitter': dict(jitter_config),
                 'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
                 'force_eval_center_candidate': bool(force_eval_center_candidate),
@@ -3441,6 +3624,9 @@ def main() -> None:
         args.target_speed_launch_compensation_enabled,
         args.target_speed_max_accel_mps2,
         args.target_speed_uncapped_accel,
+        args.evaluation_policy,
+        args.evaluation_max_episode_steps,
+        args.random_strategy_seed,
     )
 
 

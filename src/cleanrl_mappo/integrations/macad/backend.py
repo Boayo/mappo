@@ -298,6 +298,52 @@ class LegacyMACADBackend:
         if hasattr(self.raw_env, "_interceptor_enabled"):
             self.raw_env._interceptor_enabled = bool(enabled)
 
+    def configure_evaluation_policy(
+        self,
+        evaluation_policy: str,
+        *,
+        ego_agent_id: str,
+        controlled_agents: Sequence[str],
+    ) -> None:
+        """Apply evaluation-only NPC control without rebuilding scene metadata."""
+        policy = str(evaluation_policy).strip().lower()
+        if policy not in {"mappo", "random_strategy", "optimal_strategy"}:
+            raise ValueError("unsupported evaluation policy: {!r}".format(policy))
+        if policy == "mappo":
+            return
+
+        actor_maps = [self._actor_configs]
+        env_actor_configs = getattr(self.raw_env, "_actor_configs", None)
+        if isinstance(env_actor_configs, dict) and all(
+            env_actor_configs is not actor_map for actor_map in actor_maps
+        ):
+            actor_maps.append(env_actor_configs)
+        configs = getattr(self.raw_env, "configs", None)
+        if isinstance(configs, dict):
+            config_actor_map = configs.get("actors")
+            if isinstance(config_actor_map, dict) and all(
+                config_actor_map is not actor_map for actor_map in actor_maps
+            ):
+                actor_maps.append(config_actor_map)
+
+        use_local_planner = policy == "optimal_strategy"
+        for actor_id in controlled_agents:
+            if actor_id == ego_agent_id:
+                continue
+            for actor_map in actor_maps:
+                actor_cfg = actor_map.get(actor_id)
+                if not isinstance(actor_cfg, dict):
+                    continue
+                actor_cfg["auto_control"] = use_local_planner
+                actor_cfg["route_follower_control"] = False
+                actor_cfg["frame_skip"] = False
+                if use_local_planner:
+                    actor_cfg["behavior_agent_ignore_obstacles"] = False
+                    actor_cfg["behavior_agent_ignore_traffic_lights"] = False
+
+        self.set_interceptor_enabled(False)
+        self._actor_configs = self._extract_actor_configs()
+
     def set_route_follower_control_enabled(
         self,
         enabled: bool,
