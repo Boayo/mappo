@@ -7673,11 +7673,11 @@ def test_legacy_backend_configures_os_and_rs_without_changing_controlled_metadat
 
     for agent_id in controlled_before:
         actor = raw_env.configs["actors"][agent_id]
-        assert actor["auto_control"] is True
+        # OS is driven by the evaluator's external AMACollision BasicAgent;
+        # leaving auto_control disabled makes the generated action reach CARLA.
+        assert actor["auto_control"] is False
         assert actor["route_follower_control"] is False
         assert actor["frame_skip"] is False
-        assert actor["behavior_agent_ignore_obstacles"] is False
-        assert actor["behavior_agent_ignore_traffic_lights"] is False
     assert backend.scene_metadata().controlled_agents == controlled_before
 
     backend.configure_evaluation_policy(
@@ -7690,6 +7690,48 @@ def test_legacy_backend_configures_os_and_rs_without_changing_controlled_metadat
         assert actor["auto_control"] is False
         assert actor["route_follower_control"] is False
         assert actor["frame_skip"] is False
+
+
+def test_optimal_strategy_control_conversion_matches_amacollision():
+    eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
+
+    control = SimpleNamespace(
+        hand_brake=False,
+        reverse=False,
+        throttle=0.7,
+        brake=0.1,
+        steer=-0.25,
+    )
+    np.testing.assert_allclose(
+        eval_routeaware_cli.vehicle_control_to_action(control),
+        np.asarray([0.6, -0.25], dtype=np.float32),
+    )
+
+    reverse_control = SimpleNamespace(
+        hand_brake=False,
+        reverse=True,
+        throttle=0.2,
+        brake=0.4,
+        steer=0.1,
+    )
+    np.testing.assert_allclose(
+        eval_routeaware_cli.vehicle_control_to_action(reverse_control),
+        np.asarray([0.2, 0.1], dtype=np.float32),
+    )
+
+
+def test_optimal_strategy_endpoint_is_not_extended():
+    eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
+
+    class FakeLocation:
+        def __init__(self, x=0.0, y=0.0, z=0.0):
+            self.x, self.y, self.z = x, y, z
+
+    actor = SimpleNamespace(get_location=lambda: FakeLocation())
+    endpoint = [12.5, -3.0, 0.13]
+    destination = eval_routeaware_cli._endpoint_location(actor, endpoint)
+
+    assert (destination.x, destination.y, destination.z) == tuple(endpoint)
 
 
 def test_evaluate_routeaware_rejects_duplicate_or_unknown_vehicle_overrides():

@@ -326,7 +326,12 @@ class LegacyMACADBackend:
             ):
                 actor_maps.append(config_actor_map)
 
-        use_local_planner = policy == "optimal_strategy"
+        # ``optimal_strategy`` is implemented by the evaluation driver with
+        # AMACollision's external BasicAgent.  Keep the environment's own
+        # BehaviorAgent available for route/measurement bookkeeping, but do
+        # not let it overwrite the action supplied by that driver.  This is
+        # evaluation-only; MAPPO/training configuration is untouched.
+        use_local_planner = False
         for actor_id in controlled_agents:
             if actor_id == ego_agent_id:
                 continue

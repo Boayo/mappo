@@ -96,6 +96,8 @@ SUPPORTED_EVALUATION_POLICIES = (
     'optimal_strategy',
 )
 RANDOM_STRATEGY_IMPLEMENTATION_VERSION = 'amacollision_discrete_v1'
+OPTIMAL_STRATEGY_IMPLEMENTATION_VERSION = 'amacollision_basic_agent_v1'
+AMACOLLISION_OPTIMAL_STRATEGY_TARGET_SPEED_KMH = 40.0
 # AMACollision samples its discrete Gym action space rather than sampling two
 # independent continuous controls.  Every template applies positive throttle,
 # which is essential to reproducing its RS baseline instead of alternating
@@ -146,6 +148,101 @@ def random_strategy_action(
         ],
         dtype=np.float32,
     )
+
+
+def vehicle_control_to_action(vehicle_control: Any) -> np.ndarray:
+    """Convert a CARLA ``VehicleControl`` to CleanRL's continuous action.
+
+    This is the same conversion used by AMACollision's baseline agent.  The
+    environment expects ``[throttle - brake, steer]`` (with the corresponding
+    reverse/hand-brake cases preserved), so no additional scaling is applied.
+    """
+    steer = float(vehicle_control.steer)
+    if bool(vehicle_control.hand_brake):
+        return np.asarray([-1.0, steer], dtype=np.float32)
+    if bool(vehicle_control.reverse):
+        forward = float(vehicle_control.brake) - float(vehicle_control.throttle)
+    else:
+        forward = float(vehicle_control.throttle) - float(vehicle_control.brake)
+    return np.asarray([forward, steer], dtype=np.float32)
+
+
+def _endpoint_location(actor: Any, endpoint: Any) -> Any:
+    """Build a CARLA Location without changing the configured endpoint."""
+    if endpoint is None:
+        raise ValueError('optimal_strategy requires an endpoint for every actor')
+    try:
+        x = float(endpoint.x)
+        y = float(endpoint.y)
+        z = float(endpoint.z)
+    except AttributeError:
+        try:
+            x, y, z = (float(endpoint[index]) for index in range(3))
+        except (TypeError, ValueError, IndexError) as exc:
+            raise ValueError(
+                'optimal_strategy endpoint must provide x/y/z coordinates; '
+                'got {!r}'.format(endpoint)
+            ) from exc
+
+    # Avoid importing/constructing a second CARLA client-side type here.  A
+    # Location returned by the actor is the same CARLA Python type accepted by
+    # BasicAgent.set_destination().
+    location_type = type(actor.get_location())
+    try:
+        return location_type(x=x, y=y, z=z)
+    except TypeError:
+        return location_type(x, y, z)
+
+
+def _build_optimal_strategy_agents(
+    raw_env: Any,
+    controlled_agents: Sequence[str],
+) -> Dict[str, Any]:
+    """Create one AMACollision-style BasicAgent per controlled NPC.
+
+    The destination is copied verbatim from ``raw_env._end_pos``.  In
+    particular, this helper deliberately does not apply AMACollision's
+    historical ``get_next_waypoint(..., 0.2)`` endpoint extension because the
+    current evaluation contract requires the project's original endpoints.
+    """
+    if raw_env is None:
+        raise RuntimeError('optimal_strategy requires access to the raw CARLA environment')
+    actors = getattr(raw_env, '_actors', None)
+    endpoints = getattr(raw_env, '_end_pos', None)
+    if not isinstance(actors, Mapping) or not isinstance(endpoints, Mapping):
+        raise RuntimeError(
+            'optimal_strategy requires raw_env._actors and raw_env._end_pos '
+            'after reset()'
+        )
+
+    # Import lazily so importing the evaluator for CLI/schema tests does not
+    # require a live CARLA Python module.
+    if __package__ in (None, ''):
+        from cleanrl_mappo.runtime.carla.PythonAPI.agents.navigation.basic_agent import BasicAgent
+    else:
+        from ..runtime.carla.PythonAPI.agents.navigation.basic_agent import BasicAgent
+
+    optimal_agents: Dict[str, Any] = {}
+    for agent_id in controlled_agents:
+        if agent_id not in actors or actors[agent_id] is None:
+            raise RuntimeError(
+                'optimal_strategy actor {!r} was not spawned after reset()'.format(
+                    agent_id
+                )
+            )
+        if agent_id not in endpoints:
+            raise RuntimeError(
+                'optimal_strategy actor {!r} has no configured endpoint'.format(
+                    agent_id
+                )
+            )
+        agent = BasicAgent(
+            actors[agent_id],
+            target_speed=AMACOLLISION_OPTIMAL_STRATEGY_TARGET_SPEED_KMH,
+        )
+        agent.set_destination(_endpoint_location(actors[agent_id], endpoints[agent_id]))
+        optimal_agents[agent_id] = agent
+    return optimal_agents
 
 
 def parse_evaluation_agent_blueprint(value: str) -> Tuple[str, str]:
@@ -1975,6 +2072,7 @@ def evaluate(
             'otherlane_events': [],
             'goal': [],
         }
+        optimal_strategy_agents: Optional[Dict[str, Any]] = None
 
         if recovery_state is not None:
             recovered_agent_stats = recovery_state.get('agent_stats', {})
@@ -2003,6 +2101,14 @@ def evaluate(
             else:
                 obs_dict, meta = env.reset()
                 _set_evaluation_episode_limit(env, evaluation_max_episode_steps)
+            if evaluation_policy == 'optimal_strategy':
+                # CARLA recreates the actor objects on every reset, so the
+                # AMACollision BasicAgents must be rebuilt per episode.  The
+                # endpoint is copied from the current environment unchanged.
+                optimal_strategy_agents = _build_optimal_strategy_agents(
+                    raw_env,
+                    config.controlled_agents,
+                )
             if generator is not None:
                 generator.reset_anchor_state()
             episode_t_max = int(getattr(env, '_max_env_steps', config.max_episode_steps))
@@ -2175,11 +2281,16 @@ def evaluate(
                             for agent_id in config.controlled_agents
                         ]
                     else:
-                        # The raw environment ignores these neutral actions after
-                        # evaluation-only LocalPlanner control is enabled.
+                        if optimal_strategy_agents is None:
+                            raise RuntimeError(
+                                'optimal_strategy BasicAgents were not initialized '
+                                'for the current episode'
+                            )
                         baseline_actions = [
-                            np.zeros(2, dtype=np.float32)
-                            for _ in config.controlled_agents
+                            vehicle_control_to_action(
+                                optimal_strategy_agents[agent_id].run_step()
+                            )
+                            for agent_id in config.controlled_agents
                         ]
                     controls = torch.as_tensor(
                         np.asarray(baseline_actions),

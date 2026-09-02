@@ -192,7 +192,7 @@ EVAL_SCRIPT_PROFILES = {
     },
 }
 SCRIPT_EVAL_PROFILE_KEY = "os_rs_comparison"
-SCRIPT_EVALUATION_POLICY = "random_strategy"
+SCRIPT_EVALUATION_POLICY = "optimal_strategy"
 SCRIPT_RANDOM_STRATEGY_SEED = 1
 # Match the formal training launcher's process-level CARLA safety net.
 # Set to 0 to disable automatic evaluation recovery.
