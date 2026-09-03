@@ -36,7 +36,10 @@ from train_intersection2npc_mappo_offline_resnet import (  # noqa: E402
 )
 
 
-RIGHT_CLICK_SCENE_KEY = "tjunction2npc_swapsym"
+# Use the same SSUI3C_TOWN3 start/end geometry as AMACollision.  The historical
+# swapsym preset remains available for reproducing older runs, but is no longer
+# the default formal training scene.
+RIGHT_CLICK_SCENE_KEY = "tjunction2npc"
 RIGHT_CLICK_RESUME_CHECKPOINT = ""
 # Keep any explicitly requested resume separate from earlier T-junction runs.
 RIGHT_CLICK_BRANCH_LOG_DIR = "/home/simplexity/zxr/mappo/mappo/logs/cleanrl_mappo"

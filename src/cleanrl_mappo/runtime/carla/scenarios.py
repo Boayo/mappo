@@ -222,7 +222,8 @@ class Scenarios(object):
         "map": "Town03",
         "actors": {
             "ego": {
-                "start": [170.5, 78, 0.4],
+                # Match AMACollision's SSUI3C_TOWN3 geometry exactly.
+                "start": [174, 86, 0.4],
                 "end": [131.2, 56, 0]
             },
             "car1": {
@@ -230,14 +231,12 @@ class Scenarios(object):
                 "end": [215.4,62.6,0],
             },
             "car2": { #right side
-                "start": [183, 59, 0.4],
-                # Keep the destination well beyond the junction so the local
-                # planner still has a straight exit segment after the turn.
-                "end": [163.4, 115.8, 0.13],
+                "start": [188, 59, 0.4],
+                "end": [163.4, 90.8, 0.13],
             },
             "car3": { #left side
                 "start": [147.6, 62.6, 0.4],
-                "end": [167.2, 110.4, 0],
+                "end": [167.2, 85.4, 0],
             }
         },
         "weather_distribution": [0],
