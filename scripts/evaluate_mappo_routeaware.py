@@ -257,7 +257,7 @@ def _default_script_output_dir(
         )
         if evaluation_policy == "random_strategy":
             return policy_root / RANDOM_STRATEGY_IMPLEMENTATION_VERSION
-        return policy_root
+        return policy_root / OPTIMAL_STRATEGY_IMPLEMENTATION_VERSION
     condition_suffix = evaluation_vehicle_condition_slug(
         evaluation_vehicle_blueprints or {}
     )

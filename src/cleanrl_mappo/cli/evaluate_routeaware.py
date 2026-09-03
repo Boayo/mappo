@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import pickle
 import random
 import sys
@@ -96,8 +97,7 @@ SUPPORTED_EVALUATION_POLICIES = (
     'optimal_strategy',
 )
 RANDOM_STRATEGY_IMPLEMENTATION_VERSION = 'amacollision_discrete_v1'
-OPTIMAL_STRATEGY_IMPLEMENTATION_VERSION = 'amacollision_basic_agent_v1'
-AMACOLLISION_OPTIMAL_STRATEGY_TARGET_SPEED_KMH = 40.0
+OPTIMAL_STRATEGY_IMPLEMENTATION_VERSION = 'basic_agent_role_speed_limited_v2'
 # AMACollision samples its discrete Gym action space rather than sampling two
 # independent continuous controls.  Every template applies positive throttle,
 # which is essential to reproducing its RS baseline instead of alternating
@@ -197,13 +197,17 @@ def _endpoint_location(actor: Any, endpoint: Any) -> Any:
 def _build_optimal_strategy_agents(
     raw_env: Any,
     controlled_agents: Sequence[str],
+    target_speeds_kmh: Mapping[str, float],
 ) -> Dict[str, Any]:
-    """Create one AMACollision-style BasicAgent per controlled NPC.
+    """Create one BasicAgent per controlled NPC under the shared speed bounds.
 
     The destination is copied verbatim from ``raw_env._end_pos``.  In
     particular, this helper deliberately does not apply AMACollision's
     historical ``get_next_waypoint(..., 0.2)`` endpoint extension because the
     current evaluation contract requires the project's original endpoints.
+    The BasicAgent target speed is likewise resolved per actor from the same
+    vehicle-role ceiling available to MAPPO, rather than AMACollision's
+    unconstrained 40 km/h baseline setting.
     """
     if raw_env is None:
         raise RuntimeError('optimal_strategy requires access to the raw CARLA environment')
@@ -236,9 +240,21 @@ def _build_optimal_strategy_agents(
                     agent_id
                 )
             )
+        if agent_id not in target_speeds_kmh:
+            raise RuntimeError(
+                'optimal_strategy actor {!r} has no resolved target-speed limit'.format(
+                    agent_id
+                )
+            )
+        target_speed_kmh = float(target_speeds_kmh[agent_id])
+        if not math.isfinite(target_speed_kmh) or target_speed_kmh <= 0.0:
+            raise ValueError(
+                'optimal_strategy target speed for {!r} must be finite and positive; '
+                'got {!r}'.format(agent_id, target_speed_kmh)
+            )
         agent = BasicAgent(
             actors[agent_id],
-            target_speed=AMACOLLISION_OPTIMAL_STRATEGY_TARGET_SPEED_KMH,
+            target_speed=target_speed_kmh,
         )
         agent.set_destination(_endpoint_location(actors[agent_id], endpoints[agent_id]))
         optimal_agents[agent_id] = agent
@@ -571,7 +587,7 @@ def _default_output_dir(
         )
         if policy == 'random_strategy':
             return policy_root / RANDOM_STRATEGY_IMPLEMENTATION_VERSION
-        return policy_root
+        return policy_root / OPTIMAL_STRATEGY_IMPLEMENTATION_VERSION
     mapping = dict(evaluation_vehicle_blueprints or {})
     if not mapping:
         return root
@@ -763,6 +779,27 @@ def _resolved_vehicle_role_controls(config: MAPPOConfig) -> Dict[str, Dict[str, 
     return result
 
 
+def _optimal_strategy_target_speeds_kmh(config: MAPPOConfig) -> Dict[str, float]:
+    """Use the same per-vehicle target-speed ceiling as the learned policy."""
+    controls = _resolved_vehicle_role_controls(config)
+    result: Dict[str, float] = {}
+    for agent_id in config.controlled_agents:
+        if agent_id not in controls:
+            raise ValueError(
+                'optimal_strategy has no resolved vehicle-role controls for {!r}'.format(
+                    agent_id
+                )
+            )
+        target_speed_mps = float(controls[agent_id]['target_speed_max_mps'])
+        if not math.isfinite(target_speed_mps) or target_speed_mps <= 0.0:
+            raise ValueError(
+                'optimal_strategy target-speed limit for {!r} must be finite and '
+                'positive; got {!r}'.format(agent_id, target_speed_mps)
+            )
+        result[agent_id] = target_speed_mps * 3.6
+    return result
+
+
 def _print_target_speed_sanity(config: MAPPOConfig) -> None:
     controls = _resolved_vehicle_role_controls(config)
     cap = getattr(config, 'target_speed_max_accel_mps2', 2.5)
@@ -830,6 +867,7 @@ def _evaluation_state_signature(
     target_speed_launch_compensation_enabled: Optional[bool] = None,
     evaluation_max_episode_steps: int = EVALUATION_MAX_EPISODE_STEPS,
     target_speed_max_accel_mps2: Optional[float] = 2.5,
+    optimal_strategy_target_speeds_kmh: Optional[Mapping[str, float]] = None,
 ) -> Dict[str, Any]:
     return {
         'checkpoint': str(Path(checkpoint_path).expanduser()),
@@ -841,6 +879,17 @@ def _evaluation_state_signature(
             if normalize_evaluation_policy(evaluation_policy) == 'random_strategy'
             else None
         ),
+        'optimal_strategy_implementation_version': (
+            OPTIMAL_STRATEGY_IMPLEMENTATION_VERSION
+            if normalize_evaluation_policy(evaluation_policy) == 'optimal_strategy'
+            else None
+        ),
+        'optimal_strategy_target_speeds_kmh': {
+            agent_id: float(value)
+            for agent_id, value in sorted(
+                (optimal_strategy_target_speeds_kmh or {}).items()
+            )
+        },
         'mode': 'greedy' if greedy else 'stochastic',
         'terminate_on_collision_to_ego': bool(terminate_on_collision_to_ego),
         'eval_start_jitter': dict(jitter_config),
@@ -1457,6 +1506,11 @@ def evaluate(
         if evaluation_policy == 'random_strategy'
         else None
     )
+    optimal_strategy_implementation_version = (
+        OPTIMAL_STRATEGY_IMPLEMENTATION_VERSION
+        if evaluation_policy == 'optimal_strategy'
+        else None
+    )
     evaluation_max_episode_steps = int(evaluation_max_episode_steps)
     if evaluation_max_episode_steps < 1:
         raise ValueError('--evaluation-max-episode-steps must be positive')
@@ -1516,6 +1570,7 @@ def evaluate(
             'evaluation_policy': evaluation_policy,
             'random_strategy_seed': int(random_strategy_seed),
             'random_strategy_implementation_version': random_strategy_implementation_version,
+            'optimal_strategy_implementation_version': optimal_strategy_implementation_version,
             'evaluation_max_episode_steps': evaluation_max_episode_steps,
             'mode': 'greedy' if greedy else 'stochastic',
             'device': str(device),
@@ -1641,6 +1696,11 @@ def evaluate(
             dict(evaluation_vehicle_blueprints),
         )
     bootstrap_config.__post_init__()
+    optimal_strategy_target_speeds_kmh = (
+        _optimal_strategy_target_speeds_kmh(bootstrap_config)
+        if evaluation_policy == 'optimal_strategy'
+        else {}
+    )
     print(
         'effective checkpoint config: env_id={} frame_stack={} image_encoder_variant={} '
         'resnet_online_mode={} share_frozen_resnet_backbone={} '
@@ -1669,6 +1729,17 @@ def evaluate(
             bool(resume_evaluation),
         )
     )
+    if optimal_strategy_target_speeds_kmh:
+        print(
+            'optimal-strategy role speed limits: {}'.format(
+                ', '.join(
+                    '{}={:.3f}km/h'.format(agent_id, target_speed_kmh)
+                    for agent_id, target_speed_kmh in sorted(
+                        optimal_strategy_target_speeds_kmh.items()
+                    )
+                )
+            )
+        )
     if evaluation_vehicle_blueprints:
         print(
             'evaluation vehicle overrides: {}'.format(
@@ -1712,6 +1783,7 @@ def evaluate(
         bootstrap_config.target_speed_launch_compensation_enabled,
         evaluation_max_episode_steps,
         bootstrap_config.target_speed_max_accel_mps2,
+        optimal_strategy_target_speeds_kmh,
     )
     recovery_state: Optional[Dict[str, Any]] = None
     if resume_evaluation and evaluation_state_path.is_file():
@@ -1750,6 +1822,10 @@ def evaluate(
             'evaluation_policy': evaluation_policy,
             'random_strategy_seed': int(random_strategy_seed),
             'random_strategy_implementation_version': random_strategy_implementation_version,
+            'optimal_strategy_implementation_version': optimal_strategy_implementation_version,
+            'optimal_strategy_target_speeds_kmh': dict(
+                sorted(optimal_strategy_target_speeds_kmh.items())
+            ),
             'evaluation_max_episode_steps': evaluation_max_episode_steps,
             'mode': 'greedy' if greedy else 'stochastic',
             'device': str(device),
@@ -1820,6 +1896,10 @@ def evaluate(
                 'evaluation_policy': evaluation_policy,
                 'random_strategy_seed': int(random_strategy_seed),
                 'random_strategy_implementation_version': random_strategy_implementation_version,
+                'optimal_strategy_implementation_version': optimal_strategy_implementation_version,
+                'optimal_strategy_target_speeds_kmh': dict(
+                    sorted(optimal_strategy_target_speeds_kmh.items())
+                ),
                 'evaluation_max_episode_steps': evaluation_max_episode_steps,
                 'mode': 'greedy' if greedy else 'stochastic',
                 'device': str(device),
@@ -2108,6 +2188,7 @@ def evaluate(
                 optimal_strategy_agents = _build_optimal_strategy_agents(
                     raw_env,
                     config.controlled_agents,
+                    optimal_strategy_target_speeds_kmh,
                 )
             if generator is not None:
                 generator.reset_anchor_state()
@@ -2809,6 +2890,12 @@ def evaluate(
                 'checkpoint': resolved_checkpoint,
                 'evaluation_policy': evaluation_policy,
                 'random_strategy_implementation_version': random_strategy_implementation_version,
+                'optimal_strategy_implementation_version': optimal_strategy_implementation_version,
+                'optimal_strategy_target_speeds_kmh_json': json.dumps(
+                    optimal_strategy_target_speeds_kmh,
+                    sort_keys=True,
+                    separators=(',', ':'),
+                ),
                 'npc_reward_version': config.npc_reward_version,
                 'image_encoder_variant': config.image_encoder_variant,
                 'frame_stack': config.frame_stack,
@@ -3096,6 +3183,12 @@ def evaluate(
                     'episode': episode,
                     'evaluation_policy': evaluation_policy,
                     'random_strategy_implementation_version': random_strategy_implementation_version,
+                    'optimal_strategy_implementation_version': optimal_strategy_implementation_version,
+                    'optimal_strategy_target_speeds_kmh_json': json.dumps(
+                        optimal_strategy_target_speeds_kmh,
+                        sort_keys=True,
+                        separators=(',', ':'),
+                    ),
                     'npc_reward_version': config.npc_reward_version,
                     'image_encoder_variant': config.image_encoder_variant,
                     'frame_stack': config.frame_stack,
@@ -3196,6 +3289,10 @@ def evaluate(
                     'evaluation_policy': evaluation_policy,
                     'random_strategy_seed': int(random_strategy_seed),
                     'random_strategy_implementation_version': random_strategy_implementation_version,
+                    'optimal_strategy_implementation_version': optimal_strategy_implementation_version,
+                    'optimal_strategy_target_speeds_kmh': dict(
+                        sorted(optimal_strategy_target_speeds_kmh.items())
+                    ),
                     'evaluation_max_episode_steps': evaluation_max_episode_steps,
                     'mode': 'greedy' if greedy else 'stochastic',
                     'device': str(device),
@@ -3362,6 +3459,12 @@ def evaluate(
             'checkpoint': resolved_checkpoint,
             'evaluation_policy': evaluation_policy,
             'random_strategy_implementation_version': random_strategy_implementation_version,
+            'optimal_strategy_implementation_version': optimal_strategy_implementation_version,
+            'optimal_strategy_target_speeds_kmh_json': json.dumps(
+                optimal_strategy_target_speeds_kmh,
+                sort_keys=True,
+                separators=(',', ':'),
+            ),
             'evaluation_max_episode_steps': evaluation_max_episode_steps,
             'npc_reward_version': config.npc_reward_version,
             'image_encoder_variant': config.image_encoder_variant,
@@ -3588,6 +3691,12 @@ def evaluate(
         paper_summary: Dict[str, Any] = {
             'evaluation_policy': evaluation_policy,
             'random_strategy_implementation_version': random_strategy_implementation_version,
+            'optimal_strategy_implementation_version': optimal_strategy_implementation_version,
+            'optimal_strategy_target_speeds_kmh_json': json.dumps(
+                optimal_strategy_target_speeds_kmh,
+                sort_keys=True,
+                separators=(',', ':'),
+            ),
             'evaluation_max_episode_steps': evaluation_max_episode_steps,
             'npc_reward_version': config.npc_reward_version,
             'image_encoder_variant': config.image_encoder_variant,
@@ -3668,6 +3777,10 @@ def evaluate(
                 'evaluation_policy': evaluation_policy,
                 'random_strategy_seed': int(random_strategy_seed),
                 'random_strategy_implementation_version': random_strategy_implementation_version,
+                'optimal_strategy_implementation_version': optimal_strategy_implementation_version,
+                'optimal_strategy_target_speeds_kmh': dict(
+                    sorted(optimal_strategy_target_speeds_kmh.items())
+                ),
                 'evaluation_max_episode_steps': evaluation_max_episode_steps,
                 'mode': 'greedy' if greedy else 'stochastic',
                 'device': str(device),

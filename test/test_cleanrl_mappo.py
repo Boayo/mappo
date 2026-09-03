@@ -7720,6 +7720,62 @@ def test_optimal_strategy_control_conversion_matches_amacollision():
     )
 
 
+def test_optimal_strategy_speed_limits_match_policy_role_limits():
+    eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
+    config = MAPPOConfig()
+
+    target_speeds_kmh = eval_routeaware_cli._optimal_strategy_target_speeds_kmh(config)
+
+    assert target_speeds_kmh == pytest.approx(
+        {
+            "car2": config.carlacola_target_speed_max_mps * 3.6,
+            "car3": config.tesla_target_speed_max_mps * 3.6,
+        }
+    )
+    assert target_speeds_kmh == pytest.approx({"car2": 18.0, "car3": 21.6})
+
+
+def test_optimal_strategy_builds_basic_agents_with_role_speed_limits(monkeypatch):
+    eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
+    basic_agent_module = importlib.import_module(
+        "cleanrl_mappo.runtime.carla.PythonAPI.agents.navigation.basic_agent"
+    )
+
+    class FakeLocation:
+        def __init__(self, x=0.0, y=0.0, z=0.0):
+            self.x, self.y, self.z = x, y, z
+
+    class FakeBasicAgent:
+        def __init__(self, actor, target_speed):
+            self.actor = actor
+            self.target_speed = target_speed
+            self.destination = None
+
+        def set_destination(self, destination):
+            self.destination = destination
+
+    monkeypatch.setattr(basic_agent_module, "BasicAgent", FakeBasicAgent)
+    raw_env = SimpleNamespace(
+        _actors={
+            "car2": SimpleNamespace(get_location=lambda: FakeLocation()),
+            "car3": SimpleNamespace(get_location=lambda: FakeLocation()),
+        },
+        _end_pos={
+            "car2": [1.0, 2.0, 0.5],
+            "car3": [3.0, 4.0, 0.5],
+        },
+    )
+
+    agents = eval_routeaware_cli._build_optimal_strategy_agents(
+        raw_env,
+        ["car2", "car3"],
+        {"car2": 18.0, "car3": 21.6},
+    )
+
+    assert agents["car2"].target_speed == pytest.approx(18.0)
+    assert agents["car3"].target_speed == pytest.approx(21.6)
+
+
 def test_optimal_strategy_endpoint_is_not_extended():
     eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
 
@@ -8853,6 +8909,33 @@ def test_os_rs_protocol_changes_evaluation_signature():
     )
 
 
+def test_optimal_strategy_speed_limits_change_evaluation_signature():
+    eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
+    common = dict(
+        checkpoint_path="checkpoint.pt",
+        controlled_agents=["car2", "car3"],
+        greedy=False,
+        terminate_on_collision_to_ego=True,
+        jitter_config={"enabled": True, "seed": 1},
+        evaluation_policy="optimal_strategy",
+    )
+
+    role_limited = eval_routeaware_cli._evaluation_state_signature(
+        **common,
+        optimal_strategy_target_speeds_kmh={"car2": 18.0, "car3": 21.6},
+    )
+    legacy_40kmh = eval_routeaware_cli._evaluation_state_signature(
+        **common,
+        optimal_strategy_target_speeds_kmh={"car2": 40.0, "car3": 40.0},
+    )
+
+    assert role_limited != legacy_40kmh
+    assert (
+        role_limited["optimal_strategy_implementation_version"]
+        == eval_routeaware_cli.OPTIMAL_STRATEGY_IMPLEMENTATION_VERSION
+    )
+
+
 def test_os_rs_default_output_directories_are_isolated():
     eval_routeaware_cli = importlib.import_module("cleanrl_mappo.cli.evaluate_routeaware")
     checkpoint = str(
@@ -8877,9 +8960,10 @@ def test_os_rs_default_output_directories_are_isolated():
 
     assert random_dir.name == eval_routeaware_cli.RANDOM_STRATEGY_IMPLEMENTATION_VERSION
     assert random_dir.parent.name == "random_strategy"
-    assert optimal_dir.name == "optimal_strategy"
+    assert optimal_dir.name == eval_routeaware_cli.OPTIMAL_STRATEGY_IMPLEMENTATION_VERSION
+    assert optimal_dir.parent.name == "optimal_strategy"
     assert random_dir.parent.parent.name == "comparison_100step"
-    assert optimal_dir.parent.name == "comparison_100step"
+    assert optimal_dir.parent.parent.name == "comparison_100step"
     assert random_dir != optimal_dir
 
 
@@ -8963,8 +9047,9 @@ def test_evaluate_routeaware_wrapper_builds_optimal_strategy_in_separate_directo
 
     assert argv[argv.index("--evaluation-policy") + 1] == "optimal_strategy"
     output_dir = Path(argv[argv.index("--output-dir") + 1])
-    assert output_dir.name == "optimal_strategy"
-    assert output_dir.parent.name == "comparison_100step"
+    assert output_dir.name == evaluate_wrapper.OPTIMAL_STRATEGY_IMPLEMENTATION_VERSION
+    assert output_dir.parent.name == "optimal_strategy"
+    assert output_dir.parent.parent.name == "comparison_100step"
 
 
 def test_evaluate_routeaware_wrapper_defaults_to_randomized_geometry_report(monkeypatch):
