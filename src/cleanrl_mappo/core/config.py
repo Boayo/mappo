@@ -469,6 +469,19 @@ class MAPPOConfig:
             raise ValueError('lstm_cell_size must be positive')
         if self.recurrent_sequence_length <= 0:
             raise ValueError('recurrent_sequence_length must be positive')
+        if self.use_lstm:
+            if self.minibatch_size < self.recurrent_sequence_length:
+                raise ValueError(
+                    'minibatch_size must be at least recurrent_sequence_length when '
+                    f'use_lstm=True; got minibatch_size={self.minibatch_size}, '
+                    f'recurrent_sequence_length={self.recurrent_sequence_length}'
+                )
+            if self.minibatch_size % self.recurrent_sequence_length != 0:
+                raise ValueError(
+                    'minibatch_size must be divisible by recurrent_sequence_length when '
+                    f'use_lstm=True; got minibatch_size={self.minibatch_size}, '
+                    f'recurrent_sequence_length={self.recurrent_sequence_length}'
+                )
         if self.base_target_speed <= 0.0:
             raise ValueError(f'base_target_speed must be positive, got {self.base_target_speed}')
         for name in ('carlacola_base_target_speed', 'tesla_base_target_speed'):

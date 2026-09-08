@@ -392,17 +392,16 @@ SCRIPT_VEHICLE_DYNAMICS_MANIFEST: str | None = str(
 # Geometry-fix pilot runs should not preload an old calibrated block-threshold manifest.
 SCRIPT_ROUTE_SCORE_THRESHOLD_MANIFEST: str | None = None
 SCRIPT_STAGE1_RESUME_CHECKPOINT: str | None = None
-SCRIPT_FORMAL_RESUME_CHECKPOINT: str | None = (
-    "/home/simplexity/zxr/mappo/logs/cleanrl_mappo/"
-    "intersection2npc_targetspeed_routeobs_formal_20260612_173657/checkpoints/latest.pt"
-)
+SCRIPT_FORMAL_RESUME_CHECKPOINT: str | None = None
 SCRIPT_TRAIN_OVERRIDES = {
-    # Keep this None while resuming so the CLI infers the original run directory
-    # from SCRIPT_FORMAL_RESUME_CHECKPOINT instead of creating a timestamped run.
+    # Start formal recurrent runs from a fresh policy checkpoint.
     "run_name": None,
     "npc_reward_version": "advrs_residual_collision",
     "total_timesteps": 1_000_000,
-    "resume": SCRIPT_FORMAL_RESUME_CHECKPOINT,
+    "resume": None,
+    "use_lstm": True,
+    "lstm_cell_size": 64,
+    "recurrent_sequence_length": 32,
     "rollout_length": 128,
     "num_candidates": 5,
     "candidate_horizon": 96,
@@ -556,6 +555,7 @@ def build_script_argv(argv: list[str]) -> list[str]:
     if run_name:
         cli_args.extend(["--run-name", str(run_name)])
     bool_flag_overrides = {
+        "use_lstm": ("--use-lstm", "--no-use-lstm"),
         "clip_vloss": ("--clip-vloss", "--no-clip-vloss"),
         "popart_enabled": ("--popart-enabled", "--no-popart-enabled"),
         "router_resample": ("--router-resample", "--no-router-resample"),

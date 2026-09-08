@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import torch
 
 from cleanrl_mappo.core.buffer import MAPPOBuffer
+from cleanrl_mappo.core.config import MAPPOConfig
 from cleanrl_mappo.core.networks import MAPPOPolicyValueNet
 
 
@@ -122,3 +124,154 @@ def test_recurrent_buffer_minibatch_starts_from_saved_lstm_state() -> None:
     assert torch.all(batches[1].actor_hidden == 2.0)
     assert torch.all(batches[1].actor_cell == 2.25)
     assert torch.all(batches[1].critic_cell == 2.5)
+
+
+def test_recurrent_step_forward_matches_sequence_forward() -> None:
+    torch.manual_seed(23)
+    model = _model()
+    time_steps = 5
+    actor_obs = torch.randn(time_steps, 1, 2, 6)
+    critic_obs = torch.randn(time_steps, 1, 2, 8)
+    actions = torch.tanh(torch.randn(time_steps, 1, 2, 2))
+    actor_reset = torch.tensor(
+        [[[0.0, 0.0]], [[1.0, 1.0]], [[1.0, 1.0]], [[1.0, 1.0]], [[1.0, 1.0]]]
+    )
+    critic_reset = torch.tensor([[0.0], [1.0], [1.0], [1.0], [1.0]])
+    initial_actor_state = model.initial_actor_state(1, torch.device("cpu"))
+    initial_critic_state = model.initial_critic_state(1, torch.device("cpu"))
+
+    sequence = model.get_action_and_value_sequence(
+        actor_obs,
+        critic_obs,
+        initial_actor_state,
+        initial_critic_state,
+        actor_reset,
+        critic_reset,
+        action=actions,
+    )
+
+    actor_state = tuple(state.clone() for state in initial_actor_state)
+    critic_state = tuple(state.clone() for state in initial_critic_state)
+    step_means = []
+    step_logprobs = []
+    step_values = []
+    for time_index in range(time_steps):
+        step = model.get_action_and_value_recurrent(
+            actor_obs[time_index],
+            critic_obs[time_index],
+            actor_state,
+            critic_state,
+            actor_reset[time_index],
+            critic_reset[time_index],
+            action=actions[time_index],
+        )
+        step_logprobs.append(step[1])
+        step_values.append(step[3])
+        step_means.append(step[4])
+        actor_state, critic_state = step[6], step[7]
+
+    torch.testing.assert_close(torch.stack(step_means), sequence[4])
+    torch.testing.assert_close(torch.stack(step_logprobs), sequence[1])
+    torch.testing.assert_close(torch.stack(step_values), sequence[3])
+    torch.testing.assert_close(actor_state[0], sequence[6][0])
+    torch.testing.assert_close(actor_state[1], sequence[6][1])
+    torch.testing.assert_close(critic_state[0], sequence[7][0])
+    torch.testing.assert_close(critic_state[1], sequence[7][1])
+
+
+def test_mid_sequence_reset_matches_fresh_lstm_state() -> None:
+    torch.manual_seed(29)
+    model = _model()
+    time_steps = 5
+    actor_obs = torch.randn(time_steps, 1, 2, 6)
+    critic_obs = torch.randn(time_steps, 1, 2, 8)
+    actions = torch.tanh(torch.randn(time_steps, 1, 2, 2))
+    actor_reset = torch.ones(time_steps, 1, 2)
+    critic_reset = torch.ones(time_steps, 1)
+    actor_reset[3] = 0.0
+    critic_reset[3] = 0.0
+    initial_actor_state = (torch.randn(1, 2, 8), torch.randn(1, 2, 8))
+    initial_critic_state = (torch.randn(1, 8), torch.randn(1, 8))
+
+    sequence = model.get_action_and_value_sequence(
+        actor_obs,
+        critic_obs,
+        initial_actor_state,
+        initial_critic_state,
+        actor_reset,
+        critic_reset,
+        action=actions,
+    )
+    prefix = model.get_action_and_value_sequence(
+        actor_obs[:4],
+        critic_obs[:4],
+        initial_actor_state,
+        initial_critic_state,
+        actor_reset[:4],
+        critic_reset[:4],
+        action=actions[:4],
+    )
+    fresh = model.get_action_and_value_recurrent(
+        actor_obs[3],
+        critic_obs[3],
+        model.initial_actor_state(1, torch.device("cpu")),
+        model.initial_critic_state(1, torch.device("cpu")),
+        torch.zeros(1, 2),
+        torch.zeros(1),
+        action=actions[3],
+    )
+
+    torch.testing.assert_close(sequence[4][3], fresh[4])
+    torch.testing.assert_close(sequence[1][3], fresh[1])
+    torch.testing.assert_close(sequence[3][3], fresh[3])
+    torch.testing.assert_close(prefix[6][0], fresh[6][0])
+    torch.testing.assert_close(prefix[6][1], fresh[6][1])
+    torch.testing.assert_close(prefix[7][0], fresh[7][0])
+    torch.testing.assert_close(prefix[7][1], fresh[7][1])
+
+
+def test_recurrent_config_rejects_invalid_minibatch_sequence_pair() -> None:
+    with pytest.raises(ValueError, match=r"minibatch_size.*recurrent_sequence_length"):
+        MAPPOConfig(
+            minibatch_size=100,
+            recurrent_sequence_length=32,
+            use_lstm=True,
+        )
+
+    config = MAPPOConfig(
+        minibatch_size=128,
+        recurrent_sequence_length=32,
+        use_lstm=True,
+    )
+    assert config.minibatch_size == 128
+    assert config.recurrent_sequence_length == 32
+
+
+def test_recurrent_backward_produces_lstm_gradients() -> None:
+    torch.manual_seed(31)
+    model = _model()
+    time_steps = 5
+    actor_obs = torch.randn(time_steps, 1, 2, 6)
+    critic_obs = torch.randn(time_steps, 1, 2, 8)
+    actions = torch.tanh(torch.randn(time_steps, 1, 2, 2))
+    outputs = model.get_action_and_value_sequence(
+        actor_obs,
+        critic_obs,
+        model.initial_actor_state(1, torch.device("cpu")),
+        model.initial_critic_state(1, torch.device("cpu")),
+        torch.ones(time_steps, 1, 2),
+        torch.ones(time_steps, 1),
+        action=actions,
+    )
+    loss = outputs[4].square().mean() + outputs[3].square().mean()
+    loss.backward()
+
+    actor_grads = [parameter.grad for parameter in model.actor_lstm.parameters()]
+    critic_grads = [parameter.grad for parameter in model.critic_lstm.parameters()]
+    assert any(gradient is not None for gradient in actor_grads)
+    assert any(gradient is not None for gradient in critic_grads)
+    for gradient in actor_grads + critic_grads:
+        if gradient is not None:
+            assert torch.isfinite(gradient).all()
+    assert any(gradient is not None and torch.any(gradient != 0.0) for gradient in actor_grads)
+    assert any(gradient is not None and torch.any(gradient != 0.0) for gradient in critic_grads)

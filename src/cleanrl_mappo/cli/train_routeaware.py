@@ -1,9 +1,5 @@
 from __future__ import annotations
 
-import json
-
-import json
-
 import argparse
 import json
 import random
@@ -1393,6 +1389,52 @@ def _batched_critic_values(
     return values
 
 
+def _recurrent_post_update_critic_values(
+    model: MAPPOPolicyValueNet,
+    batch,
+    *,
+    compute_device: torch.device,
+) -> torch.Tensor:
+    """Re-evaluate each complete rollout environment with the updated critic."""
+    if batch.critic_hidden is None or batch.critic_cell is None:
+        raise ValueError("recurrent critic state is required for recurrent evaluation")
+    if batch.critic_reset_mask is None:
+        raise ValueError("recurrent critic reset masks are required for recurrent evaluation")
+
+    post_update_values = torch.zeros_like(batch.values)
+    with torch.no_grad():
+        for env_index in range(batch.critic_obs.shape[1]):
+            critic_obs = batch.critic_obs[:, env_index : env_index + 1].to(device=compute_device)
+            critic_reset_mask = batch.critic_reset_mask[:, env_index : env_index + 1].to(
+                device=compute_device
+            )
+            critic_images = None
+            if batch.critic_images is not None:
+                critic_images = batch.critic_images[:, env_index : env_index + 1].to(
+                    device=compute_device
+                )
+            visual_features = None
+            if batch.visual_features is not None:
+                visual_features = batch.visual_features[:, env_index : env_index + 1].to(
+                    device=compute_device
+                )
+            critic_state = (
+                batch.critic_hidden[0, env_index].unsqueeze(0).to(device=compute_device),
+                batch.critic_cell[0, env_index].unsqueeze(0).to(device=compute_device),
+            )
+            env_values, _ = model.critic_values_sequence(
+                critic_obs,
+                critic_state,
+                critic_reset_mask,
+                critic_image_obs=critic_images,
+                visual_features=visual_features,
+            )
+            post_update_values[:, env_index : env_index + 1].copy_(
+                env_values.to(device=post_update_values.device, dtype=post_update_values.dtype)
+            )
+    return post_update_values
+
+
 def _resnet_actor_layer4_param_names(model: MAPPOPolicyValueNet) -> set[str]:
     return {
         name
@@ -2547,7 +2589,7 @@ def train(config: MAPPOConfig) -> None:
                     latest_positive_advantage_rate = float(positive_advantage_rate.item())
                     latest_router_follow_active_ratio = float(router_follow_active_ratio.item())
         post_update_values = (
-            flat_old_values
+            _recurrent_post_update_critic_values(model, batch, compute_device=device)
             if recurrent_enabled
             else _batched_critic_values(
                 model,
@@ -2558,7 +2600,10 @@ def train(config: MAPPOConfig) -> None:
                 batch_size=config.minibatch_size,
             )
         )
-        explained_variance = _masked_explained_variance(flat_returns, post_update_values, flat_alive_mask)
+        flat_post_update_values = post_update_values.reshape(-1, num_agents)
+        explained_variance = _masked_explained_variance(
+            flat_returns, flat_post_update_values, flat_alive_mask
+        )
         update_duration_sec = max(time.perf_counter() - update_start_time, 1e-8)
         env_steps_this_update = max(global_step - update_start_global_step, 0)
         env_steps_per_sec = float(env_steps_this_update) / update_duration_sec
