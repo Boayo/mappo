@@ -22,6 +22,11 @@ Run from the repo root with `PYTHONPATH=src`:
 
 ## Notes
 - The training core now uses the in-package `cleanrl_mappo.runtime` runtime layer directly.
+- The main MAPPO actor and centralized critic are recurrent by default. Each
+  visual/state fusion vector is passed through a single-layer 64-unit LSTM,
+  matching the placement used by AMACollision after its observation encoder.
+  Rollouts retain `(h, c)` across environment steps, reset state at episode or
+  agent boundaries, and train on contiguous 32-step sequences.
 - `MACADAdapter` is backend-agnostic; `TJunctionAdapter` remains as a compatibility alias and still supports `env_factory` injection for tests.
 - `cleanrl_mappo.integrations.register_env_backend(env_id, factory)` lets you bind an existing `env_id` to a custom backend without changing the CLI or checkpoint format.
 - `research/offline_critic_pretrain` remains the source of exported critic assets and shared dynamics constants.

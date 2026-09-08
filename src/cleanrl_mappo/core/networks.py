@@ -48,11 +48,17 @@ class MAPPOPolicyValueNet(nn.Module):
         popart_eps: float = 1e-5,
         actor_init_logstd: float = 0.0,
         share_frozen_resnet_backbone: bool = False,
+        use_lstm: bool = False,
+        lstm_cell_size: int = 64,
     ) -> None:
         super().__init__()
         self.num_agents = num_agents
         self.action_dim = action_dim
         self.agent_feature_dim = agent_feature_dim
+        self.use_lstm = bool(use_lstm)
+        self.lstm_cell_size = int(lstm_cell_size)
+        if self.lstm_cell_size <= 0:
+            raise ValueError("lstm_cell_size must be positive")
         self.image_encoder_variant = image_encoder_variant
         self.share_frozen_resnet_backbone = bool(share_frozen_resnet_backbone)
         self.frame_stack = int(image_channels // 3) if image_channels > 0 else 0
@@ -105,15 +111,27 @@ class MAPPOPolicyValueNet(nn.Module):
             )
         )
         self._load_resnet_pretrained_checkpoint(resnet_pretrained_checkpoint)
+        self.actor_lstm = (
+            nn.LSTM(agent_feature_dim, self.lstm_cell_size, num_layers=1)
+            if self.use_lstm
+            else None
+        )
+        self.global_input_dim = num_agents * agent_feature_dim
+        self.critic_lstm = (
+            nn.LSTM(self.global_input_dim, self.lstm_cell_size, num_layers=1)
+            if self.use_lstm
+            else None
+        )
+        policy_feature_dim = self.lstm_cell_size if self.use_lstm else agent_feature_dim
+        value_feature_dim = self.lstm_cell_size if self.use_lstm else self.global_input_dim
         self.actor_mean_head = nn.Sequential(
-            nn.Linear(agent_feature_dim, actor_hidden_dim),
+            nn.Linear(policy_feature_dim, actor_hidden_dim),
             nn.ReLU(),
             nn.Linear(actor_hidden_dim, action_dim),
         )
         self.actor_logstd = nn.Parameter(torch.full((1, 1, action_dim), float(actor_init_logstd)))
-        self.global_input_dim = num_agents * agent_feature_dim
         self.critic_head = nn.Sequential(
-            nn.Linear(self.global_input_dim, critic_hidden_dim),
+            nn.Linear(value_feature_dim, critic_hidden_dim),
             nn.ReLU(),
             nn.Linear(critic_hidden_dim, critic_hidden_dim),
             nn.ReLU(),
@@ -125,6 +143,17 @@ class MAPPOPolicyValueNet(nn.Module):
                 eps=popart_eps,
             ),
         )
+        self._initialize_lstm_parameters()
+
+    def _initialize_lstm_parameters(self) -> None:
+        for lstm in (self.actor_lstm, self.critic_lstm):
+            if lstm is None:
+                continue
+            for name, parameter in lstm.named_parameters():
+                if "weight" in name:
+                    nn.init.orthogonal_(parameter)
+                elif "bias" in name:
+                    nn.init.zeros_(parameter)
 
     @staticmethod
     def _build_encoder(
@@ -299,23 +328,158 @@ class MAPPOPolicyValueNet(nn.Module):
         )
         return features.reshape(batch_size, num_agents, -1)
 
+    def initial_actor_state(
+        self, batch_size: int, device: torch.device
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        shape = (int(batch_size), self.num_agents, self.lstm_cell_size)
+        return torch.zeros(shape, device=device), torch.zeros(shape, device=device)
+
+    def initial_critic_state(
+        self, batch_size: int, device: torch.device
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        shape = (int(batch_size), self.lstm_cell_size)
+        return torch.zeros(shape, device=device), torch.zeros(shape, device=device)
+
+    def _encode_agent_sequence(
+        self,
+        vector_obs: torch.Tensor,
+        image_obs: Optional[torch.Tensor],
+        encoder: nn.Module,
+        visual_features: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if vector_obs.ndim != 4:
+            raise ValueError("Expected time-major observations [T, B, agents, features]")
+        time_steps, batch_size, num_agents, obs_dim = vector_obs.shape
+        flat_images = None
+        if image_obs is not None:
+            flat_images = image_obs.reshape(time_steps * batch_size, num_agents, *image_obs.shape[3:])
+        flat_visual = None
+        if visual_features is not None:
+            flat_visual = visual_features.reshape(
+                time_steps * batch_size, num_agents, *visual_features.shape[3:]
+            )
+        encoded = self.encode_agents(
+            vector_obs.reshape(time_steps * batch_size, num_agents, obs_dim),
+            flat_images,
+            encoder,
+            visual_features=flat_visual,
+        )
+        return encoded.reshape(time_steps, batch_size, num_agents, -1)
+
+    def _run_actor_lstm(
+        self,
+        encoded: torch.Tensor,
+        state: Tuple[torch.Tensor, torch.Tensor],
+        reset_mask: torch.Tensor,
+    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if self.actor_lstm is None:
+            return encoded, state
+        time_steps, batch_size, num_agents, _ = encoded.shape
+        hidden, cell = state
+        expected = (batch_size, num_agents, self.lstm_cell_size)
+        if hidden.shape != expected or cell.shape != expected:
+            raise ValueError(
+                f"Expected actor LSTM state {expected}, got {tuple(hidden.shape)} and {tuple(cell.shape)}"
+            )
+        hidden = hidden.reshape(1, batch_size * num_agents, self.lstm_cell_size)
+        cell = cell.reshape(1, batch_size * num_agents, self.lstm_cell_size)
+        outputs = []
+        for index in range(time_steps):
+            carry = reset_mask[index].reshape(1, batch_size * num_agents, 1).to(hidden.dtype)
+            hidden, cell = hidden * carry, cell * carry
+            output, (hidden, cell) = self.actor_lstm(
+                encoded[index].reshape(1, batch_size * num_agents, -1),
+                (hidden, cell),
+            )
+            outputs.append(output.reshape(batch_size, num_agents, self.lstm_cell_size))
+        next_state = (
+            hidden.reshape(batch_size, num_agents, self.lstm_cell_size),
+            cell.reshape(batch_size, num_agents, self.lstm_cell_size),
+        )
+        return torch.stack(outputs, dim=0), next_state
+
+    def _run_critic_lstm(
+        self,
+        encoded: torch.Tensor,
+        state: Tuple[torch.Tensor, torch.Tensor],
+        reset_mask: torch.Tensor,
+    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        joint = encoded.reshape(encoded.shape[0], encoded.shape[1], -1)
+        if self.critic_lstm is None:
+            return joint, state
+        time_steps, batch_size, _ = joint.shape
+        hidden, cell = state
+        expected = (batch_size, self.lstm_cell_size)
+        if hidden.shape != expected or cell.shape != expected:
+            raise ValueError(
+                f"Expected critic LSTM state {expected}, got {tuple(hidden.shape)} and {tuple(cell.shape)}"
+            )
+        hidden, cell = hidden.unsqueeze(0), cell.unsqueeze(0)
+        outputs = []
+        for index in range(time_steps):
+            carry = reset_mask[index].reshape(1, batch_size, 1).to(hidden.dtype)
+            hidden, cell = hidden * carry, cell * carry
+            output, (hidden, cell) = self.critic_lstm(
+                joint[index : index + 1], (hidden, cell)
+            )
+            outputs.append(output.squeeze(0))
+        return torch.stack(outputs, dim=0), (hidden.squeeze(0), cell.squeeze(0))
+
+    def actor_params_sequence(
+        self,
+        actor_vector_obs: torch.Tensor,
+        actor_state: Tuple[torch.Tensor, torch.Tensor],
+        actor_reset_mask: torch.Tensor,
+        actor_image_obs: Optional[torch.Tensor] = None,
+        visual_features: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        encoded = self._encode_agent_sequence(
+            actor_vector_obs,
+            actor_image_obs,
+            self.actor_encoder,
+            visual_features=visual_features,
+        )
+        recurrent, next_state = self._run_actor_lstm(encoded, actor_state, actor_reset_mask)
+        mean = self.actor_mean_head(recurrent)
+        log_std = self.actor_logstd.expand(*mean.shape).clamp(LOG_STD_MIN, LOG_STD_MAX)
+        return mean, log_std, next_state
+
+    def critic_values_sequence(
+        self,
+        critic_vector_obs: torch.Tensor,
+        critic_state: Tuple[torch.Tensor, torch.Tensor],
+        critic_reset_mask: torch.Tensor,
+        critic_image_obs: Optional[torch.Tensor] = None,
+        visual_features: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        encoded = self._encode_agent_sequence(
+            critic_vector_obs,
+            critic_image_obs,
+            self.critic_encoder,
+            visual_features=visual_features,
+        )
+        recurrent, next_state = self._run_critic_lstm(encoded, critic_state, critic_reset_mask)
+        values = self.critic_head(recurrent.reshape(-1, recurrent.shape[-1]))
+        return values.reshape(*critic_vector_obs.shape[:2], self.num_agents), next_state
+
     def actor_params(
         self,
         actor_vector_obs: torch.Tensor,
         actor_image_obs: Optional[torch.Tensor] = None,
         visual_features: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        encoded = self.encode_agents(
-            actor_vector_obs,
-            actor_image_obs,
-            self.actor_encoder,
-            visual_features=visual_features,
+        state = self.initial_actor_state(actor_vector_obs.shape[0], actor_vector_obs.device)
+        reset = torch.zeros(
+            1, actor_vector_obs.shape[0], self.num_agents, device=actor_vector_obs.device
         )
-        mean = self.actor_mean_head(encoded.reshape(-1, encoded.shape[-1]))
-        mean = mean.reshape(actor_vector_obs.shape[0], self.num_agents, self.action_dim)
-        log_std = self.actor_logstd.expand(actor_vector_obs.shape[0], self.num_agents, self.action_dim)
-        log_std = log_std.clamp(min=LOG_STD_MIN, max=LOG_STD_MAX)
-        return mean, log_std
+        mean, log_std, _ = self.actor_params_sequence(
+            actor_vector_obs.unsqueeze(0),
+            state,
+            reset,
+            None if actor_image_obs is None else actor_image_obs.unsqueeze(0),
+            None if visual_features is None else visual_features.unsqueeze(0),
+        )
+        return mean.squeeze(0), log_std.squeeze(0)
 
     def critic_values(
         self,
@@ -323,15 +487,16 @@ class MAPPOPolicyValueNet(nn.Module):
         critic_image_obs: Optional[torch.Tensor] = None,
         visual_features: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        encoded = self.encode_agents(
-            critic_vector_obs,
-            critic_image_obs,
-            self.critic_encoder,
-            visual_features=visual_features,
+        state = self.initial_critic_state(critic_vector_obs.shape[0], critic_vector_obs.device)
+        reset = torch.zeros(1, critic_vector_obs.shape[0], device=critic_vector_obs.device)
+        values, _ = self.critic_values_sequence(
+            critic_vector_obs.unsqueeze(0),
+            state,
+            reset,
+            None if critic_image_obs is None else critic_image_obs.unsqueeze(0),
+            None if visual_features is None else visual_features.unsqueeze(0),
         )
-        flattened = encoded.reshape(encoded.shape[0], -1)
-        values = self.critic_head(flattened)
-        return values.reshape(critic_vector_obs.shape[0], self.num_agents)
+        return values.squeeze(0)
 
     def normalize_value_targets(self, values: torch.Tensor) -> torch.Tensor:
         return self.critic_head[-1].normalize(values)
@@ -411,6 +576,103 @@ class MAPPOPolicyValueNet(nn.Module):
                 problems.append(f"unexpected keys: {unexpected}")
             raise RuntimeError("Incompatible MAPPOPolicyValueNet checkpoint state_dict: " + "; ".join(problems))
 
+    def get_action_and_value_sequence(
+        self,
+        actor_vector_obs: torch.Tensor,
+        critic_vector_obs: torch.Tensor,
+        actor_state: Tuple[torch.Tensor, torch.Tensor],
+        critic_state: Tuple[torch.Tensor, torch.Tensor],
+        actor_reset_mask: torch.Tensor,
+        critic_reset_mask: torch.Tensor,
+        actor_image_obs: Optional[torch.Tensor] = None,
+        critic_image_obs: Optional[torch.Tensor] = None,
+        action: Optional[torch.Tensor] = None,
+        visual_features: Optional[torch.Tensor] = None,
+    ) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        Tuple[torch.Tensor, torch.Tensor],
+        Tuple[torch.Tensor, torch.Tensor],
+    ]:
+        if self.shared_image_backbone is not None and visual_features is None:
+            source_images = actor_image_obs if actor_image_obs is not None else critic_image_obs
+            if source_images is None:
+                raise ValueError("raw images or precomputed visual_features are required")
+            time_steps, batch_size, num_agents = source_images.shape[:3]
+            flat_images = source_images.reshape(
+                time_steps * batch_size, num_agents, *source_images.shape[3:]
+            )
+            visual_features = self.encode_visual_features(flat_images).reshape(
+                time_steps, batch_size, num_agents, self.frame_stack, -1
+            )
+        mean, log_std, next_actor_state = self.actor_params_sequence(
+            actor_vector_obs,
+            actor_state,
+            actor_reset_mask,
+            actor_image_obs,
+            visual_features,
+        )
+        std = log_std.exp()
+        dist = Normal(mean, std)
+        if action is None:
+            raw_action = dist.rsample()
+            action = self.squash_action(raw_action)
+        else:
+            action = action.clamp(min=-1.0 + TANH_EPS, max=1.0 - TANH_EPS)
+            raw_action = self.unsquash_action(action)
+        logprob = self._squashed_logprob(dist, raw_action, action)
+        entropy_raw = dist.rsample()
+        entropy_action = self.squash_action(entropy_raw)
+        entropy = -self._squashed_logprob(dist, entropy_raw, entropy_action)
+        value, next_critic_state = self.critic_values_sequence(
+            critic_vector_obs,
+            critic_state,
+            critic_reset_mask,
+            critic_image_obs,
+            visual_features,
+        )
+        return (
+            action,
+            logprob,
+            entropy,
+            value,
+            mean,
+            log_std,
+            next_actor_state,
+            next_critic_state,
+        )
+
+    def get_action_and_value_recurrent(
+        self,
+        actor_vector_obs: torch.Tensor,
+        critic_vector_obs: torch.Tensor,
+        actor_state: Tuple[torch.Tensor, torch.Tensor],
+        critic_state: Tuple[torch.Tensor, torch.Tensor],
+        actor_reset_mask: torch.Tensor,
+        critic_reset_mask: torch.Tensor,
+        actor_image_obs: Optional[torch.Tensor] = None,
+        critic_image_obs: Optional[torch.Tensor] = None,
+        action: Optional[torch.Tensor] = None,
+        visual_features: Optional[torch.Tensor] = None,
+    ):
+        outputs = self.get_action_and_value_sequence(
+            actor_vector_obs.unsqueeze(0),
+            critic_vector_obs.unsqueeze(0),
+            actor_state,
+            critic_state,
+            actor_reset_mask.unsqueeze(0),
+            critic_reset_mask.unsqueeze(0),
+            None if actor_image_obs is None else actor_image_obs.unsqueeze(0),
+            None if critic_image_obs is None else critic_image_obs.unsqueeze(0),
+            None if action is None else action.unsqueeze(0),
+            None if visual_features is None else visual_features.unsqueeze(0),
+        )
+        return tuple(item.squeeze(0) if index < 6 else item for index, item in enumerate(outputs))
+
     def get_action_and_value(
         self,
         actor_vector_obs: torch.Tensor,
@@ -420,35 +682,17 @@ class MAPPOPolicyValueNet(nn.Module):
         action: Optional[torch.Tensor] = None,
         visual_features: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        if self.shared_image_backbone is not None and visual_features is None:
-            source_images = actor_image_obs if actor_image_obs is not None else critic_image_obs
-            if source_images is None:
-                raise ValueError("raw images or precomputed visual_features are required")
-            visual_features = self.encode_visual_features(source_images)
-        mean, log_std = self.actor_params(
+        batch_size = actor_vector_obs.shape[0]
+        outputs = self.get_action_and_value_recurrent(
             actor_vector_obs,
-            actor_image_obs,
-            visual_features=visual_features,
-        )
-        std = log_std.exp()
-        dist = Normal(mean, std)
-
-        if action is None:
-            raw_action = dist.rsample()
-            action = self.squash_action(raw_action)
-        else:
-            action = action.clamp(min=-1.0 + TANH_EPS, max=1.0 - TANH_EPS)
-            raw_action = self.unsquash_action(action)
-
-        logprob = self._squashed_logprob(dist, raw_action, action)
-
-        entropy_raw = dist.rsample()
-        entropy_action = self.squash_action(entropy_raw)
-        entropy = -self._squashed_logprob(dist, entropy_raw, entropy_action)
-
-        value = self.critic_values(
             critic_vector_obs,
+            self.initial_actor_state(batch_size, actor_vector_obs.device),
+            self.initial_critic_state(batch_size, critic_vector_obs.device),
+            torch.zeros(batch_size, self.num_agents, device=actor_vector_obs.device),
+            torch.zeros(batch_size, device=critic_vector_obs.device),
+            actor_image_obs,
             critic_image_obs,
-            visual_features=visual_features,
+            action,
+            visual_features,
         )
-        return action, logprob, entropy, value, mean, log_std
+        return outputs[:6]

@@ -152,6 +152,10 @@ def _load_policy(
 ) -> Optional[MAPPOPolicyValueNet]:
     if not checkpoint_path:
         return None
+    payload = torch.load(checkpoint_path, map_location=device)
+    saved_config = payload.get("config", {}) or {}
+    config.use_lstm = bool(saved_config.get("use_lstm", False))
+    config.lstm_cell_size = int(saved_config.get("lstm_cell_size", config.lstm_cell_size))
     model = MAPPOPolicyValueNet(
         actor_obs_dim=actor_obs_dim,
         critic_obs_dim=critic_obs_dim,
@@ -171,8 +175,9 @@ def _load_policy(
         popart_beta=config.popart_beta,
         popart_eps=config.popart_eps,
         actor_init_logstd=config.actor_init_logstd,
+        use_lstm=config.use_lstm,
+        lstm_cell_size=config.lstm_cell_size,
     ).to(device)
-    payload = torch.load(checkpoint_path, map_location=device)
     model.load_state_dict_compat(payload["model"])
     model.eval()
     return model
@@ -281,6 +286,10 @@ def collect(args: argparse.Namespace) -> None:
                 "selected_candidate_idx": [],
             }
             scenario_instance: Dict[str, Any] = {}
+            actor_state = None if policy is None else policy.initial_actor_state(1, device)
+            critic_state = None if policy is None else policy.initial_critic_state(1, device)
+            actor_reset_mask = torch.zeros(1, len(config.controlled_agents), device=device)
+            critic_reset_mask = torch.zeros(1, device=device)
             for step_index in range(config.max_episode_steps):
                 with torch.no_grad():
                     if policy is None:
@@ -290,9 +299,13 @@ def collect(args: argparse.Namespace) -> None:
                             device=device,
                         )
                     else:
-                        actions, _, _, _, _, _ = policy.get_action_and_value(
+                        actions, _, _, _, _, _, next_actor_state, next_critic_state = policy.get_action_and_value_recurrent(
                             actor_obs,
                             critic_obs,
+                            actor_state,
+                            critic_state,
+                            actor_reset_mask,
+                            critic_reset_mask,
                             actor_image_obs=images,
                             critic_image_obs=images,
                         )
@@ -345,9 +358,26 @@ def collect(args: argparse.Namespace) -> None:
                 arrays["selected_candidate_idx"].append(
                     routing.selected_candidate_idx[0].detach().cpu().numpy().astype(np.int64)
                 )
-                next_obs, _, _, _, infos, extras = env.step(
+                next_obs, _, terminated, truncated, infos, extras = env.step(
                     _controls_to_env_dict(control_selection.env_controls[0], config.controlled_agents)
                 )
+                if policy is not None:
+                    done_agents = torch.tensor(
+                        [[
+                            bool(terminated.get(agent_id, False))
+                            or bool(truncated.get(agent_id, False))
+                            or not bool(extras.alive_mask.get(agent_id, True))
+                            for agent_id in config.controlled_agents
+                        ]],
+                        device=device,
+                    )
+                    actor_state = (
+                        next_actor_state[0].masked_fill(done_agents.unsqueeze(-1), 0.0),
+                        next_actor_state[1].masked_fill(done_agents.unsqueeze(-1), 0.0),
+                    )
+                    critic_state = next_critic_state
+                    actor_reset_mask = 1.0 - done_agents.to(torch.float32)
+                    critic_reset_mask = torch.ones(1, device=device)
                 for info in infos.values():
                     instance = info.get("scenario_instance") if isinstance(info, dict) else None
                     if isinstance(instance, dict):

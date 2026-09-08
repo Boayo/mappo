@@ -252,6 +252,11 @@ def parse_args() -> MAPPOConfig:
     parser.add_argument('--vf-coef', type=float, default=defaults.vf_coef)
     parser.add_argument('--update-epochs', type=int, default=defaults.update_epochs)
     parser.add_argument('--minibatch-size', type=int, default=defaults.minibatch_size)
+    parser.add_argument('--use-lstm', dest='use_lstm', action='store_true')
+    parser.add_argument('--no-use-lstm', dest='use_lstm', action='store_false')
+    parser.set_defaults(use_lstm=defaults.use_lstm)
+    parser.add_argument('--lstm-cell-size', type=int, default=defaults.lstm_cell_size)
+    parser.add_argument('--recurrent-sequence-length', type=int, default=defaults.recurrent_sequence_length)
     parser.add_argument('--popart-enabled', dest='popart_enabled', action='store_true')
     parser.add_argument('--no-popart-enabled', dest='popart_enabled', action='store_false')
     parser.set_defaults(popart_enabled=defaults.popart_enabled)
@@ -314,6 +319,9 @@ def parse_args() -> MAPPOConfig:
     config.vf_coef = args.vf_coef
     config.update_epochs = args.update_epochs
     config.minibatch_size = args.minibatch_size
+    config.use_lstm = args.use_lstm
+    config.lstm_cell_size = args.lstm_cell_size
+    config.recurrent_sequence_length = args.recurrent_sequence_length
     config.popart_enabled = args.popart_enabled
     config.popart_beta = args.popart_beta
     config.popart_eps = args.popart_eps
@@ -449,6 +457,17 @@ def _mean_info_component(
 def load_checkpoint(model: MAPPOPolicyValueNet, optimizer: torch.optim.Optimizer, resume_path: str, device: torch.device) -> Dict[str, object]:
     payload = torch.load(resume_path, map_location=device)
     saved_config = payload.get('config', {}) or {}
+    saved_use_lstm = bool(
+        saved_config.get(
+            'use_lstm',
+            any(str(key).startswith('actor_lstm.') for key in (payload.get('model') or {})),
+        )
+    )
+    if saved_use_lstm != bool(getattr(model, 'use_lstm', saved_use_lstm)):
+        raise ValueError(
+            f'Checkpoint use_lstm={saved_use_lstm} is incompatible with the current model '
+            f'use_lstm={getattr(model, "use_lstm", saved_use_lstm)}. Start a fresh LSTM run or use a matching checkpoint.'
+        )
     critic_obs_schema = payload.get('critic_obs_schema', saved_config.get('critic_obs_schema'))
     if critic_obs_schema != 'relative_v1':
         raise ValueError(
@@ -602,7 +621,12 @@ def train(config: MAPPOConfig) -> None:
         popart_beta=config.popart_beta,
         popart_eps=config.popart_eps,
         actor_init_logstd=config.actor_init_logstd,
+        use_lstm=config.use_lstm,
+        lstm_cell_size=config.lstm_cell_size,
     ).to(device)
+    recurrent_enabled = bool(
+        config.use_lstm and callable(getattr(model, 'get_action_and_value_recurrent', None))
+    )
     optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate_at(global_step), eps=1e-5)
     generator = VectorizedCandidateGenerator(
         agent_specs=config.agent_specs(),
@@ -634,7 +658,12 @@ def train(config: MAPPOConfig) -> None:
         device=rollout_storage_device,
         image_shape=image_shape,
         share_image_storage=(current_actor_images is current_critic_images),
+        recurrent_hidden_dim=(config.lstm_cell_size if recurrent_enabled else 0),
     )
+    actor_state = model.initial_actor_state(config.num_envs, device) if recurrent_enabled else None
+    critic_state = model.initial_critic_state(config.num_envs, device) if recurrent_enabled else None
+    actor_reset_mask = torch.zeros(config.num_envs, num_agents, device=device)
+    critic_reset_mask = torch.zeros(config.num_envs, device=device)
     if getattr(config, 'resume', None):
         payload = load_checkpoint(model, optimizer, config.resume, device)
         global_step = int(payload.get('global_step', 0))
@@ -699,7 +728,30 @@ def train(config: MAPPOConfig) -> None:
             current_router_temperature = config.router_temperature_at(global_step)
             step_global_step = global_step + config.num_envs
             with torch.no_grad():
-                actions, logprobs, _, values, _, _ = model.get_action_and_value(current_actor_obs, current_critic_obs, actor_image_obs=current_actor_images, critic_image_obs=current_critic_images)
+                stored_actor_state = (
+                    tuple(value.detach().clone() for value in actor_state)
+                    if recurrent_enabled else (None, None)
+                )
+                stored_critic_state = (
+                    tuple(value.detach().clone() for value in critic_state)
+                    if recurrent_enabled else (None, None)
+                )
+                stored_actor_reset_mask = actor_reset_mask.detach().clone()
+                stored_critic_reset_mask = critic_reset_mask.detach().clone()
+                if recurrent_enabled:
+                    actions, logprobs, _, values, _, _, next_actor_state, next_critic_state = model.get_action_and_value_recurrent(
+                        current_actor_obs, current_critic_obs, actor_state, critic_state,
+                        actor_reset_mask, critic_reset_mask,
+                        actor_image_obs=current_actor_images,
+                        critic_image_obs=current_critic_images,
+                    )
+                else:
+                    actions, logprobs, _, values, _, _ = model.get_action_and_value(
+                        current_actor_obs, current_critic_obs,
+                        actor_image_obs=current_actor_images,
+                        critic_image_obs=current_critic_images,
+                    )
+                    next_actor_state = next_critic_state = None
             candidate_batch = generator.generate(current_state_tensor, actions)
             routing = router.evaluate(candidate_batch.candidate_obs4, candidate_batch.valid_step_mask, sample=config.router_resample, temperature=current_router_temperature)
             selected_controls = generator.selected_controls(current_state_tensor, candidate_batch.candidate_waypoints, routing.selected_candidate_idx)
@@ -742,6 +794,7 @@ def train(config: MAPPOConfig) -> None:
             rollover_critic_dicts = []
             rollover_image_dicts = []
             rollover_state_dicts = []
+            reset_env_indices = []
             next_alive_masks = []
             alive_mask = _mask_from_obs(current_actor_obs)
             for env_index, env in enumerate(envs):
@@ -800,6 +853,7 @@ def train(config: MAPPOConfig) -> None:
                 bootstrap_critic_dicts.append(extras.critic_obs)
                 bootstrap_image_dicts.append(extras.image_obs)
                 if extras.episode_done:
+                    reset_env_indices.append(env_index)
                     episodes_completed += 1
                     completed_episode_rows.append(
                         _build_episode_row(
@@ -834,7 +888,16 @@ def train(config: MAPPOConfig) -> None:
             rollover_actor_images = _image_dicts_to_tensor(rollover_image_dicts, config.controlled_agents, device)
             rollover_state_tensor = _state_dicts_to_tensor(rollover_state_dicts, config.controlled_agents, device)
             with torch.no_grad():
-                next_values = model.critic_values(bootstrap_critic_obs, bootstrap_actor_images)
+                if recurrent_enabled:
+                    next_values, _ = model.critic_values_sequence(
+                        bootstrap_critic_obs.unsqueeze(0),
+                        next_critic_state,
+                        torch.ones(1, config.num_envs, device=device),
+                        None if bootstrap_actor_images is None else bootstrap_actor_images.unsqueeze(0),
+                    )
+                    next_values = next_values.squeeze(0)
+                else:
+                    next_values = model.critic_values(bootstrap_critic_obs, bootstrap_actor_images)
             next_alive_mask = torch.as_tensor(next_alive_masks, dtype=torch.float32, device=device)
             routing_safe_count = routing.safe_candidate_count.to(torch.float32)
             routing_all_blocked = routing.all_blocked.to(torch.float32)
@@ -846,7 +909,7 @@ def train(config: MAPPOConfig) -> None:
             ).squeeze(-1)
             selected_route_margin = routing.selected_route_score.to(torch.float32) - float(config.tau_block)
             best_selected_route_gap = best_route_score - routing.selected_route_score.to(torch.float32)
-            buffer.add(actor_obs=current_actor_obs, critic_obs=current_critic_obs, actor_images=current_actor_images, critic_images=current_critic_images, actions=actions, logprobs=logprobs, rewards=rewards_tensor, values=values, next_values=next_values, terminated=terminated_tensor, truncated=truncated_tensor, alive_mask=alive_mask, next_alive_mask=next_alive_mask, selected_route_score=routing.selected_route_score, all_blocked=routing_all_blocked, safe_candidate_count=routing_safe_count)
+            buffer.add(actor_obs=current_actor_obs, critic_obs=current_critic_obs, actor_images=current_actor_images, critic_images=current_critic_images, actions=actions, logprobs=logprobs, rewards=rewards_tensor, values=values, next_values=next_values, terminated=terminated_tensor, truncated=truncated_tensor, alive_mask=alive_mask, next_alive_mask=next_alive_mask, selected_route_score=routing.selected_route_score, all_blocked=routing_all_blocked, safe_candidate_count=routing_safe_count, actor_hidden=stored_actor_state[0], actor_cell=stored_actor_state[1], critic_hidden=stored_critic_state[0], critic_cell=stored_critic_state[1], actor_reset_mask=stored_actor_reset_mask, critic_reset_mask=stored_critic_reset_mask)
             mean_raw_env_reward += float(masked_mean(raw_rewards_tensor, alive_mask).item())
             mean_shaped_reward += float(masked_mean(raw_rewards_tensor, alive_mask).item())
             mean_train_reward_after_scale += float(masked_mean(rewards_tensor, alive_mask).item())
@@ -856,6 +919,26 @@ def train(config: MAPPOConfig) -> None:
             mean_best_selected_route_gap += float(masked_mean(best_selected_route_gap, alive_mask).item())
             mean_safe_count += float(masked_mean(routing_safe_count, alive_mask).item())
             mean_all_blocked += float(masked_mean(routing_all_blocked, alive_mask).item())
+            if recurrent_enabled:
+                done_agents = (terminated_tensor + truncated_tensor) > 0.0
+                revived_agents = (alive_mask <= 0.0) & (next_alive_mask > 0.0)
+                reset_agents = done_agents | revived_agents
+                next_actor_hidden = next_actor_state[0].masked_fill(reset_agents.unsqueeze(-1), 0.0)
+                next_actor_cell = next_actor_state[1].masked_fill(reset_agents.unsqueeze(-1), 0.0)
+                next_actor_reset_mask = (1.0 - reset_agents.to(torch.float32)) * next_alive_mask
+                next_critic_hidden, next_critic_cell = next_critic_state
+                next_critic_reset_mask = torch.ones(config.num_envs, device=device)
+                for env_index in reset_env_indices:
+                    next_actor_hidden[env_index].zero_()
+                    next_actor_cell[env_index].zero_()
+                    next_critic_hidden[env_index].zero_()
+                    next_critic_cell[env_index].zero_()
+                    next_actor_reset_mask[env_index].zero_()
+                    next_critic_reset_mask[env_index] = 0.0
+                actor_state = (next_actor_hidden.detach(), next_actor_cell.detach())
+                critic_state = (next_critic_hidden.detach(), next_critic_cell.detach())
+                actor_reset_mask = next_actor_reset_mask.detach()
+                critic_reset_mask = next_critic_reset_mask.detach()
             current_actor_obs = rollover_actor_obs
             current_critic_obs = rollover_critic_obs
             current_actor_images = rollover_actor_images
@@ -879,7 +962,77 @@ def train(config: MAPPOConfig) -> None:
         flat_normalized_advantages = masked_normalize(flat_advantages, flat_alive_mask)
         flat_actor_images = None if batch.actor_images is None else batch.actor_images.reshape(-1, num_agents, *batch.actor_images.shape[3:])
         flat_critic_images = None if batch.critic_images is None else batch.critic_images.reshape(-1, num_agents, *batch.critic_images.shape[3:])
-        total_samples = flat_actor_obs.shape[0]
+        if recurrent_enabled:
+            for _epoch in range(config.update_epochs):
+                for recurrent_batch in buffer.iter_recurrent_minibatches(
+                    sequence_length=config.recurrent_sequence_length,
+                    minibatch_size=config.minibatch_size,
+                    shuffle=True,
+                ):
+                    for name in (
+                        'actor_obs', 'critic_obs', 'actions', 'logprobs', 'values',
+                        'advantages', 'returns', 'alive_mask', 'actor_hidden', 'actor_cell',
+                        'critic_hidden', 'critic_cell', 'actor_reset_mask',
+                        'critic_reset_mask', 'time_mask',
+                    ):
+                        value = getattr(recurrent_batch, name)
+                        setattr(recurrent_batch, name, value.to(device=device))
+                    for name in ('actor_images', 'critic_images'):
+                        value = getattr(recurrent_batch, name)
+                        if value is not None:
+                            setattr(recurrent_batch, name, value.to(device=device))
+                    _, newlogprob, entropy, newvalue, _, _, _, _ = model.get_action_and_value_sequence(
+                        recurrent_batch.actor_obs,
+                        recurrent_batch.critic_obs,
+                        (recurrent_batch.actor_hidden, recurrent_batch.actor_cell),
+                        (recurrent_batch.critic_hidden, recurrent_batch.critic_cell),
+                        recurrent_batch.actor_reset_mask,
+                        recurrent_batch.critic_reset_mask,
+                        actor_image_obs=recurrent_batch.actor_images,
+                        critic_image_obs=recurrent_batch.critic_images,
+                        action=recurrent_batch.actions,
+                    )
+                    mb_alive_mask = recurrent_batch.alive_mask * recurrent_batch.time_mask.unsqueeze(-1)
+                    logratio = newlogprob - recurrent_batch.logprobs
+                    ratio = logratio.exp()
+                    pg_loss1 = -recurrent_batch.advantages * ratio
+                    pg_loss2 = -recurrent_batch.advantages * torch.clamp(
+                        ratio, 1.0 - config.clip_coef, 1.0 + config.clip_coef
+                    )
+                    policy_loss = masked_mean(torch.maximum(pg_loss1, pg_loss2), mb_alive_mask)
+                    if popart_enabled:
+                        normalized_newvalue = model.normalize_value_targets(newvalue)
+                        normalized_returns = model.normalize_value_targets(recurrent_batch.returns)
+                        value_loss = masked_mean(
+                            (normalized_newvalue - normalized_returns) ** 2, mb_alive_mask
+                        )
+                    elif config.clip_vloss:
+                        value_pred_clipped = recurrent_batch.values + torch.clamp(
+                            newvalue - recurrent_batch.values,
+                            min=-config.clip_coef,
+                            max=config.clip_coef,
+                        )
+                        value_loss = masked_mean(
+                            torch.maximum(
+                                (newvalue - recurrent_batch.returns) ** 2,
+                                (value_pred_clipped - recurrent_batch.returns) ** 2,
+                            ),
+                            mb_alive_mask,
+                        )
+                    else:
+                        value_loss = masked_mean(
+                            (newvalue - recurrent_batch.returns) ** 2, mb_alive_mask
+                        )
+                    entropy_loss = masked_mean(entropy, mb_alive_mask)
+                    loss = policy_loss + config.vf_coef * value_loss - current_ent_coef * entropy_loss
+                    optimizer.zero_grad(set_to_none=True)
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm)
+                    optimizer.step()
+                    latest_policy_loss = float(policy_loss.item())
+                    latest_value_loss = float(value_loss.item())
+                    latest_entropy_loss = float(entropy_loss.item())
+        total_samples = 0 if recurrent_enabled else flat_actor_obs.shape[0]
         indices = np.arange(total_samples)
         for _epoch in range(config.update_epochs):
             np.random.shuffle(indices)
@@ -940,12 +1093,16 @@ def train(config: MAPPOConfig) -> None:
                 latest_policy_loss = float(policy_loss.item())
                 latest_value_loss = float(value_loss.item())
                 latest_entropy_loss = float(entropy_loss.item())
-        post_update_values = _batched_critic_values(
-            model,
-            flat_critic_obs,
-            flat_critic_images,
-            compute_device=device,
-            batch_size=config.minibatch_size,
+        post_update_values = (
+            flat_old_values
+            if recurrent_enabled
+            else _batched_critic_values(
+                model,
+                flat_critic_obs,
+                flat_critic_images,
+                compute_device=device,
+                batch_size=config.minibatch_size,
+            )
         )
         explained_variance = _masked_explained_variance(flat_returns, post_update_values, flat_alive_mask)
         update_duration_sec = max(time.perf_counter() - update_start_time, 1e-8)

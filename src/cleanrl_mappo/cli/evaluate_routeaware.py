@@ -490,6 +490,8 @@ def _load_config_from_checkpoint(checkpoint: Dict[str, Any]) -> MAPPOConfig:
     # observations existed. New signalized checkpoints always persist the flag.
     if "signal_observation_enabled" not in saved:
         config.signal_observation_enabled = False
+    if "use_lstm" not in saved:
+        config.use_lstm = False
     config.__post_init__()
     return config
 
@@ -556,6 +558,8 @@ def load_model_and_config(checkpoint_path: str, actor_obs_dim: int, critic_obs_d
         popart_beta=config.popart_beta,
         popart_eps=config.popart_eps,
         actor_init_logstd=config.actor_init_logstd,
+        use_lstm=config.use_lstm,
+        lstm_cell_size=config.lstm_cell_size,
     ).to(device)
     model.load_state_dict_compat(checkpoint['model'])
     model.eval()
@@ -2261,6 +2265,13 @@ def evaluate(
             done = False
             step_count = 0
             episode_visual_features = None
+            recurrent_enabled = model is not None and callable(
+                getattr(model, 'get_action_and_value_recurrent', None)
+            )
+            actor_state = model.initial_actor_state(1, device) if recurrent_enabled else None
+            critic_state = model.initial_critic_state(1, device) if recurrent_enabled else None
+            actor_reset_mask = torch.zeros(1, len(config.controlled_agents), device=device)
+            critic_reset_mask = torch.zeros(1, device=device)
             if visual_feature_cache is not None:
                 visual_feature_cache.clear()
             while not done:
@@ -2283,10 +2294,16 @@ def evaluate(
                     planner_refs = _stack_planner_refs(meta.get('planner_ref_dict', {}), config.controlled_agents, device)
                     with torch.no_grad():
                         if greedy:
-                            actions, _, _, _, mean_actions, _ = model.get_action_and_value(actor_obs, critic_obs, actor_image_obs=(None if episode_visual_features is not None else actor_images), critic_image_obs=(None if episode_visual_features is not None else actor_images), visual_features=episode_visual_features)
+                            if recurrent_enabled:
+                                actions, _, _, _, mean_actions, _, next_actor_state, next_critic_state = model.get_action_and_value_recurrent(actor_obs, critic_obs, actor_state, critic_state, actor_reset_mask, critic_reset_mask, actor_image_obs=(None if episode_visual_features is not None else actor_images), critic_image_obs=(None if episode_visual_features is not None else actor_images), visual_features=episode_visual_features)
+                            else:
+                                actions, _, _, _, mean_actions, _ = model.get_action_and_value(actor_obs, critic_obs, actor_image_obs=(None if episode_visual_features is not None else actor_images), critic_image_obs=(None if episode_visual_features is not None else actor_images), visual_features=episode_visual_features)
                             actions = model.squash_action(mean_actions)
                         else:
-                            actions, _, _, _, _, _ = model.get_action_and_value(actor_obs, critic_obs, actor_image_obs=(None if episode_visual_features is not None else actor_images), critic_image_obs=(None if episode_visual_features is not None else actor_images), visual_features=episode_visual_features)
+                            if recurrent_enabled:
+                                actions, _, _, _, _, _, next_actor_state, next_critic_state = model.get_action_and_value_recurrent(actor_obs, critic_obs, actor_state, critic_state, actor_reset_mask, critic_reset_mask, actor_image_obs=(None if episode_visual_features is not None else actor_images), critic_image_obs=(None if episode_visual_features is not None else actor_images), visual_features=episode_visual_features)
+                            else:
+                                actions, _, _, _, _, _ = model.get_action_and_value(actor_obs, critic_obs, actor_image_obs=(None if episode_visual_features is not None else actor_images), critic_image_obs=(None if episode_visual_features is not None else actor_images), visual_features=episode_visual_features)
                         effective_actions = build_route_effective_actions(config, state_tensor, actions, planner_refs)
                         center_backend_actions = (
                             build_backend_route_residual_actions(config, actions)
@@ -2474,6 +2491,23 @@ def evaluate(
                     'image_obs': extras.image_obs,
                     'planner_ref_dict': extras.planner_ref_dict,
                 }
+                if evaluation_policy == 'mappo' and recurrent_enabled:
+                    done_agents = torch.tensor(
+                        [[
+                            bool(terminated_dict.get(agent_id, False))
+                            or bool(truncated_dict.get(agent_id, False))
+                            or not bool(extras.alive_mask.get(agent_id, True))
+                            for agent_id in config.controlled_agents
+                        ]],
+                        device=device,
+                    )
+                    actor_state = (
+                        next_actor_state[0].masked_fill(done_agents.unsqueeze(-1), 0.0),
+                        next_actor_state[1].masked_fill(done_agents.unsqueeze(-1), 0.0),
+                    )
+                    critic_state = next_critic_state
+                    actor_reset_mask = 1.0 - done_agents.to(torch.float32)
+                    critic_reset_mask = torch.ones(1, device=device)
                 step_count += 1
                 ego_info = info_dict.get(config.ego_agent_id, {}) or {}
                 # Include the collision step itself, but never include behavior

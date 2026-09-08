@@ -268,6 +268,10 @@ def calibrate(
                 obs_dict, meta = env.reset()
             generator.reset_anchor_state()
             done = False
+            actor_state = model.initial_actor_state(1, device)
+            critic_state = model.initial_critic_state(1, device)
+            actor_reset_mask = torch.zeros(1, len(config.controlled_agents), device=device)
+            critic_reset_mask = torch.zeros(1, device=device)
             while not done:
                 actor_obs = _stack_agent_tensors(obs_dict, config.controlled_agents, device)
                 critic_obs = _stack_agent_tensors(meta['critic_obs'], config.controlled_agents, device)
@@ -281,17 +285,25 @@ def calibrate(
                 planner_refs = _stack_planner_refs(meta.get('planner_ref_dict', {}), config.controlled_agents, device)
                 with torch.no_grad():
                     if greedy:
-                        actions, _, _, _, mean_actions, _ = model.get_action_and_value(
+                        actions, _, _, _, mean_actions, _, next_actor_state, next_critic_state = model.get_action_and_value_recurrent(
                             actor_obs,
                             critic_obs,
+                            actor_state,
+                            critic_state,
+                            actor_reset_mask,
+                            critic_reset_mask,
                             actor_image_obs=actor_images,
                             critic_image_obs=actor_images,
                         )
                         actions = model.squash_action(mean_actions)
                     else:
-                        actions, _, _, _, _, _ = model.get_action_and_value(
+                        actions, _, _, _, _, _, next_actor_state, next_critic_state = model.get_action_and_value_recurrent(
                             actor_obs,
                             critic_obs,
+                            actor_state,
+                            critic_state,
+                            actor_reset_mask,
+                            critic_reset_mask,
                             actor_image_obs=actor_images,
                             critic_image_obs=actor_images,
                         )
@@ -348,6 +360,22 @@ def calibrate(
                     'image_obs': extras.image_obs,
                     'planner_ref_dict': extras.planner_ref_dict,
                 }
+                done_agents = torch.tensor(
+                    [[
+                        bool(terminated_dict.get(agent_id, False))
+                        or bool(truncated_dict.get(agent_id, False))
+                        or not bool(extras.alive_mask.get(agent_id, True))
+                        for agent_id in config.controlled_agents
+                    ]],
+                    device=device,
+                )
+                actor_state = (
+                    next_actor_state[0].masked_fill(done_agents.unsqueeze(-1), 0.0),
+                    next_actor_state[1].masked_fill(done_agents.unsqueeze(-1), 0.0),
+                )
+                critic_state = next_critic_state
+                actor_reset_mask = 1.0 - done_agents.to(torch.float32)
+                critic_reset_mask = torch.ones(1, device=device)
                 done = extras.episode_done
                 total_steps += 1
 

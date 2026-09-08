@@ -280,6 +280,9 @@ class MAPPOConfig:
     actor_hidden_dim: int = 256
     critic_hidden_dim: int = 256
     agent_feature_dim: int = 128
+    use_lstm: bool = True
+    lstm_cell_size: int = 64
+    recurrent_sequence_length: int = 32
     actor_init_logstd: float = 0.0
     image_channels: int = 0
     image_height: int = 0
@@ -459,6 +462,13 @@ class MAPPOConfig:
                 f'checkpoint_interval_updates must be >= 1, got {self.checkpoint_interval_updates}'
             )
         self.checkpoint_interval_updates = int(self.checkpoint_interval_updates)
+        self.use_lstm = bool(self.use_lstm)
+        self.lstm_cell_size = int(self.lstm_cell_size)
+        self.recurrent_sequence_length = int(self.recurrent_sequence_length)
+        if self.lstm_cell_size <= 0:
+            raise ValueError('lstm_cell_size must be positive')
+        if self.recurrent_sequence_length <= 0:
+            raise ValueError('recurrent_sequence_length must be positive')
         if self.base_target_speed <= 0.0:
             raise ValueError(f'base_target_speed must be positive, got {self.base_target_speed}')
         for name in ('carlacola_base_target_speed', 'tesla_base_target_speed'):

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Iterator, Optional, Tuple
+
+import numpy as np
 
 import torch
 
@@ -56,6 +58,13 @@ class RolloutBatch:
     safe_candidate_count: torch.Tensor
     advantages: torch.Tensor
     returns: torch.Tensor
+    actor_hidden: Optional[torch.Tensor]
+    actor_cell: Optional[torch.Tensor]
+    critic_hidden: Optional[torch.Tensor]
+    critic_cell: Optional[torch.Tensor]
+    actor_reset_mask: Optional[torch.Tensor]
+    critic_reset_mask: Optional[torch.Tensor]
+    time_mask: Optional[torch.Tensor] = None
 
 
 class MAPPOBuffer:
@@ -71,6 +80,7 @@ class MAPPOBuffer:
         image_shape: Optional[Tuple[int, int, int]] = None,
         share_image_storage: bool = False,
         visual_feature_shape: Optional[Tuple[int, int]] = None,
+        recurrent_hidden_dim: int = 0,
     ) -> None:
         self.rollout_length = rollout_length
         self.num_envs = num_envs
@@ -79,6 +89,7 @@ class MAPPOBuffer:
         self.image_shape = image_shape
         self.share_image_storage = bool(share_image_storage and image_shape is not None)
         self.visual_feature_shape = visual_feature_shape
+        self.recurrent_hidden_dim = int(recurrent_hidden_dim)
         self.step = 0
         shape = (rollout_length, num_envs, num_agents)
         self.actor_obs = torch.zeros((rollout_length, num_envs, num_agents, actor_obs_dim), device=device)
@@ -117,6 +128,21 @@ class MAPPOBuffer:
         self.safe_candidate_count = torch.zeros(shape, device=device)
         self.advantages = torch.zeros(shape, device=device)
         self.returns = torch.zeros(shape, device=device)
+        self.actor_hidden = None
+        self.actor_cell = None
+        self.critic_hidden = None
+        self.critic_cell = None
+        self.actor_reset_mask = None
+        self.critic_reset_mask = None
+        if self.recurrent_hidden_dim > 0:
+            recurrent_actor_shape = shape + (self.recurrent_hidden_dim,)
+            recurrent_critic_shape = (rollout_length, num_envs, self.recurrent_hidden_dim)
+            self.actor_hidden = torch.zeros(recurrent_actor_shape, device=device)
+            self.actor_cell = torch.zeros(recurrent_actor_shape, device=device)
+            self.critic_hidden = torch.zeros(recurrent_critic_shape, device=device)
+            self.critic_cell = torch.zeros(recurrent_critic_shape, device=device)
+            self.actor_reset_mask = torch.zeros(shape, device=device)
+            self.critic_reset_mask = torch.zeros((rollout_length, num_envs), device=device)
 
     def add(
         self,
@@ -141,6 +167,12 @@ class MAPPOBuffer:
         selected_candidate_indices: Optional[torch.Tensor] = None,
         selected_backend_actions: Optional[torch.Tensor] = None,
         visual_features: Optional[torch.Tensor] = None,
+        actor_hidden: Optional[torch.Tensor] = None,
+        actor_cell: Optional[torch.Tensor] = None,
+        critic_hidden: Optional[torch.Tensor] = None,
+        critic_cell: Optional[torch.Tensor] = None,
+        actor_reset_mask: Optional[torch.Tensor] = None,
+        critic_reset_mask: Optional[torch.Tensor] = None,
     ) -> None:
         if self.step >= self.rollout_length:
             raise IndexError('buffer is full')
@@ -186,6 +218,21 @@ class MAPPOBuffer:
         self.selected_route_score[index].copy_(selected_route_score)
         self.all_blocked[index].copy_(all_blocked)
         self.safe_candidate_count[index].copy_(safe_candidate_count)
+        recurrent_values = {
+            "actor_hidden": actor_hidden,
+            "actor_cell": actor_cell,
+            "critic_hidden": critic_hidden,
+            "critic_cell": critic_cell,
+            "actor_reset_mask": actor_reset_mask,
+            "critic_reset_mask": critic_reset_mask,
+        }
+        if self.recurrent_hidden_dim > 0:
+            missing = [name for name, value in recurrent_values.items() if value is None]
+            if missing:
+                raise ValueError(f"Missing recurrent rollout values: {missing}")
+            for name, value in recurrent_values.items():
+                target = getattr(self, name)[index]
+                target.copy_(value.detach().to(device=target.device, dtype=target.dtype))
         self.step += 1
 
     def compute_returns_and_advantages(self, gamma: float, gae_lambda: float) -> None:
@@ -241,7 +288,124 @@ class MAPPOBuffer:
             safe_candidate_count=self.safe_candidate_count[: self.step],
             advantages=self.advantages[: self.step],
             returns=self.returns[: self.step],
+            actor_hidden=None if self.actor_hidden is None else self.actor_hidden[: self.step],
+            actor_cell=None if self.actor_cell is None else self.actor_cell[: self.step],
+            critic_hidden=None if self.critic_hidden is None else self.critic_hidden[: self.step],
+            critic_cell=None if self.critic_cell is None else self.critic_cell[: self.step],
+            actor_reset_mask=(
+                None if self.actor_reset_mask is None else self.actor_reset_mask[: self.step]
+            ),
+            critic_reset_mask=(
+                None if self.critic_reset_mask is None else self.critic_reset_mask[: self.step]
+            ),
         )
+
+    @staticmethod
+    def _padded_piece(
+        source: torch.Tensor,
+        start: int,
+        stop: int,
+        env_index: int,
+        sequence_length: int,
+    ) -> torch.Tensor:
+        piece = torch.zeros(
+            (sequence_length,) + tuple(source.shape[2:]),
+            dtype=source.dtype,
+            device=source.device,
+        )
+        piece[: stop - start].copy_(source[start:stop, env_index])
+        return piece
+
+    def iter_recurrent_minibatches(
+        self,
+        *,
+        sequence_length: int,
+        minibatch_size: int,
+        shuffle: bool = True,
+    ) -> Iterator[RolloutBatch]:
+        if self.recurrent_hidden_dim <= 0:
+            raise RuntimeError("recurrent storage was not enabled for this buffer")
+        sequence_length = int(sequence_length)
+        minibatch_size = int(minibatch_size)
+        if sequence_length <= 0 or minibatch_size % sequence_length != 0:
+            raise ValueError("minibatch_size must be divisible by sequence_length")
+        chunks = [
+            (env_index, start, min(start + sequence_length, self.step))
+            for env_index in range(self.num_envs)
+            for start in range(0, self.step, sequence_length)
+        ]
+        order = np.arange(len(chunks))
+        if shuffle:
+            np.random.shuffle(order)
+        chunks_per_batch = max(1, minibatch_size // sequence_length)
+        normalized_advantages = masked_normalize(
+            self.advantages[: self.step], self.alive_mask[: self.step]
+        )
+        for batch_start in range(0, len(order), chunks_per_batch):
+            selected = [chunks[int(index)] for index in order[batch_start : batch_start + chunks_per_batch]]
+
+            def stack(source: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+                if source is None:
+                    return None
+                return torch.stack(
+                    [
+                        self._padded_piece(source, start, stop, env_index, sequence_length)
+                        for env_index, start, stop in selected
+                    ],
+                    dim=1,
+                )
+
+            time_mask = torch.zeros(
+                (sequence_length, len(selected)), dtype=torch.float32, device=self.device
+            )
+            for chunk_index, (_, start, stop) in enumerate(selected):
+                time_mask[: stop - start, chunk_index] = 1.0
+            initial_actor_hidden = torch.stack(
+                [self.actor_hidden[start, env_index] for env_index, start, _ in selected], dim=0
+            )
+            initial_actor_cell = torch.stack(
+                [self.actor_cell[start, env_index] for env_index, start, _ in selected], dim=0
+            )
+            initial_critic_hidden = torch.stack(
+                [self.critic_hidden[start, env_index] for env_index, start, _ in selected], dim=0
+            )
+            initial_critic_cell = torch.stack(
+                [self.critic_cell[start, env_index] for env_index, start, _ in selected], dim=0
+            )
+            actor_images = stack(self.actor_images)
+            critic_images = actor_images if self.share_image_storage else stack(self.critic_images)
+            yield RolloutBatch(
+                actor_obs=stack(self.actor_obs),
+                critic_obs=stack(self.critic_obs),
+                actor_images=actor_images,
+                critic_images=critic_images,
+                visual_features=stack(self.visual_features),
+                actions=stack(self.actions),
+                logprobs=stack(self.logprobs),
+                center_logprobs=stack(self.center_logprobs),
+                selected_candidate_logprobs=stack(self.selected_candidate_logprobs),
+                selected_candidate_indices=stack(self.selected_candidate_indices),
+                selected_backend_actions=stack(self.selected_backend_actions),
+                rewards=stack(self.rewards),
+                values=stack(self.values),
+                next_values=stack(self.next_values),
+                terminated=stack(self.terminated),
+                truncated=stack(self.truncated),
+                alive_mask=stack(self.alive_mask),
+                next_alive_mask=stack(self.next_alive_mask),
+                selected_route_score=stack(self.selected_route_score),
+                all_blocked=stack(self.all_blocked),
+                safe_candidate_count=stack(self.safe_candidate_count),
+                advantages=stack(normalized_advantages),
+                returns=stack(self.returns),
+                actor_hidden=initial_actor_hidden,
+                actor_cell=initial_actor_cell,
+                critic_hidden=initial_critic_hidden,
+                critic_cell=initial_critic_cell,
+                actor_reset_mask=stack(self.actor_reset_mask),
+                critic_reset_mask=stack(self.critic_reset_mask),
+                time_mask=time_mask,
+            )
 
     def reset(self) -> None:
         self.step = 0

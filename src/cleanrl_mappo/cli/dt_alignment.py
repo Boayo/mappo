@@ -246,6 +246,11 @@ def diagnose_dt_alignment(
         obs_dict, meta = env.reset()
         done = False
         step_index = 0
+        recurrent_enabled = callable(getattr(model, 'get_action_and_value_recurrent', None))
+        actor_state = model.initial_actor_state(1, device) if recurrent_enabled else None
+        critic_state = model.initial_critic_state(1, device) if recurrent_enabled else None
+        actor_reset_mask = torch.zeros(1, len(config.controlled_agents), device=device)
+        critic_reset_mask = torch.zeros(1, device=device)
         while not done and env_steps_analyzed < samples:
             actor_obs = _stack_agent_tensors(obs_dict, config.controlled_agents, device)
             critic_obs = _stack_agent_tensors(meta['critic_obs'], config.controlled_agents, device)
@@ -253,20 +258,30 @@ def diagnose_dt_alignment(
             state_tensor = _stack_agent_tensors(meta['state_dict'], config.controlled_agents, device)
             with torch.no_grad():
                 if greedy:
-                    actions, _, _, _, mean_actions, _ = model.get_action_and_value(
-                        actor_obs,
-                        critic_obs,
-                        actor_image_obs=actor_images,
-                        critic_image_obs=actor_images,
-                    )
+                    if recurrent_enabled:
+                        actions, _, _, _, mean_actions, _, next_actor_state, next_critic_state = model.get_action_and_value_recurrent(
+                            actor_obs, critic_obs, actor_state, critic_state,
+                            actor_reset_mask, critic_reset_mask,
+                            actor_image_obs=actor_images, critic_image_obs=actor_images,
+                        )
+                    else:
+                        actions, _, _, _, mean_actions, _ = model.get_action_and_value(
+                            actor_obs, critic_obs, actor_image_obs=actor_images,
+                            critic_image_obs=actor_images,
+                        )
                     actions = model.squash_action(mean_actions)
                 else:
-                    actions, _, _, _, _, _ = model.get_action_and_value(
-                        actor_obs,
-                        critic_obs,
-                        actor_image_obs=actor_images,
-                        critic_image_obs=actor_images,
-                    )
+                    if recurrent_enabled:
+                        actions, _, _, _, _, _, next_actor_state, next_critic_state = model.get_action_and_value_recurrent(
+                            actor_obs, critic_obs, actor_state, critic_state,
+                            actor_reset_mask, critic_reset_mask,
+                            actor_image_obs=actor_images, critic_image_obs=actor_images,
+                        )
+                    else:
+                        actions, _, _, _, _, _ = model.get_action_and_value(
+                            actor_obs, critic_obs, actor_image_obs=actor_images,
+                            critic_image_obs=actor_images,
+                        )
                 online_batch = online_generator.generate(state_tensor, actions)
                 online_routing = router.evaluate(
                     online_batch.candidate_obs4,
@@ -334,8 +349,25 @@ def diagnose_dt_alignment(
                 agent_id: controls[0, agent_index].detach().cpu().numpy().astype(np.float32)
                 for agent_index, agent_id in enumerate(config.controlled_agents)
             }
-            obs_dict, _, _, _, _, extras = env.step(action_dict)
+            obs_dict, _, terminated, truncated, _, extras = env.step(action_dict)
             meta = {'critic_obs': extras.critic_obs, 'state_dict': extras.state_dict, 'image_obs': extras.image_obs}
+            done_agents = torch.tensor(
+                [[
+                    bool(terminated.get(agent_id, False))
+                    or bool(truncated.get(agent_id, False))
+                    or not bool(extras.alive_mask.get(agent_id, True))
+                    for agent_id in config.controlled_agents
+                ]],
+                device=device,
+            )
+            if recurrent_enabled:
+                actor_state = (
+                    next_actor_state[0].masked_fill(done_agents.unsqueeze(-1), 0.0),
+                    next_actor_state[1].masked_fill(done_agents.unsqueeze(-1), 0.0),
+                )
+                critic_state = next_critic_state
+                actor_reset_mask = 1.0 - done_agents.to(torch.float32)
+                critic_reset_mask = torch.ones(1, device=device)
             env_steps_analyzed += 1
             step_index += 1
             done = extras.episode_done
