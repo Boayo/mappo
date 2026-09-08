@@ -8497,6 +8497,62 @@ def test_train_routeaware_wrapper_default_overrides_targetspeed_routeobs_formal_
     assert "--router-resample" in argv
 
 
+def test_formal_runner_uses_lstm_and_no_resume(monkeypatch):
+    train_wrapper = importlib.import_module("scripts.train_mappo_routeaware")
+    monkeypatch.setattr(train_wrapper, "SCRIPT_EXTRA_ARGS", [])
+    monkeypatch.setattr(train_wrapper, "SCRIPT_APPEND_TIMESTAMP_SUFFIX", False)
+    monkeypatch.setattr(train_wrapper, "SCRIPT_SMOKE_MODE", False)
+
+    argv = train_wrapper.build_script_argv(["train_mappo_routeaware.py"])
+
+    assert "--use-lstm" in argv
+    assert "--no-use-lstm" not in argv
+    assert "--resume" not in argv
+    assert argv[argv.index("--lstm-cell-size") + 1] == "64"
+    assert argv[argv.index("--recurrent-sequence-length") + 1] == "32"
+
+
+def test_formal_runner_passes_resnet_finetune_checkpoint(monkeypatch):
+    train_wrapper = importlib.import_module("scripts.train_mappo_routeaware")
+    monkeypatch.setattr(train_wrapper, "SCRIPT_EXTRA_ARGS", [])
+    monkeypatch.setattr(train_wrapper, "SCRIPT_APPEND_TIMESTAMP_SUFFIX", False)
+    monkeypatch.setattr(train_wrapper, "SCRIPT_SMOKE_MODE", False)
+
+    argv = train_wrapper.build_script_argv(["train_mappo_routeaware.py"])
+    expected_checkpoint = str(
+        ROOT
+        / "artifacts"
+        / "resnet_finetune"
+        / "intersection2npc_resnet18_photoaug"
+        / "best.pt"
+    )
+
+    assert "--resnet-pretrained-checkpoint" in argv
+    assert argv[argv.index("--resnet-pretrained-checkpoint") + 1] == expected_checkpoint
+
+
+def test_smoke_mode_overrides_only_total_timesteps(monkeypatch):
+    train_wrapper = importlib.import_module("scripts.train_mappo_routeaware")
+    monkeypatch.setattr(train_wrapper, "SCRIPT_EXTRA_ARGS", [])
+    monkeypatch.setattr(train_wrapper, "SCRIPT_APPEND_TIMESTAMP_SUFFIX", False)
+    monkeypatch.setattr(train_wrapper, "SCRIPT_SMOKE_TOTAL_TIMESTEPS", 2_000)
+    monkeypatch.setattr(train_wrapper, "SCRIPT_SMOKE_MODE", True)
+
+    smoke_argv = train_wrapper.build_script_argv(["train_mappo_routeaware.py"])
+
+    assert smoke_argv[smoke_argv.index("--total-timesteps") + 1] == "2000"
+    assert "--use-lstm" in smoke_argv
+    assert smoke_argv[smoke_argv.index("--lstm-cell-size") + 1] == "64"
+    assert smoke_argv[smoke_argv.index("--recurrent-sequence-length") + 1] == "32"
+    assert "--resnet-pretrained-checkpoint" in smoke_argv
+    assert "--resume" not in smoke_argv
+    assert "smoke" in smoke_argv[smoke_argv.index("--run-name") + 1].lower()
+
+    monkeypatch.setattr(train_wrapper, "SCRIPT_SMOKE_MODE", False)
+    formal_argv = train_wrapper.build_script_argv(["train_mappo_routeaware.py"])
+    assert formal_argv[formal_argv.index("--total-timesteps") + 1] == "1000000"
+
+
 def test_train_routeaware_wrapper_speedgoal_profile_uses_new_reward_version(monkeypatch):
     train_wrapper = importlib.import_module("scripts.train_mappo_routeaware")
     monkeypatch.setattr(train_wrapper, "SCRIPT_TRAIN_PROFILE_KEY", "continuous_popart_routeaware_speedgoal")

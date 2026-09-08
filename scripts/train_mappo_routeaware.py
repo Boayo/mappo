@@ -381,6 +381,13 @@ SCRIPT_TRAIN_PROFILE_KEY = "continuous_popart_routeaware_speedgoal"
 SCRIPT_NPC_REWARD_VERSION = "advrs_residual_collision"
 SCRIPT_IMAGE_ENCODER_VARIANT = "resnet18_frozen"
 SCRIPT_FRAMESTACK = 3
+SCRIPT_RESNET_PRETRAINED_CHECKPOINT: str | None = str(
+    _REPO_ROOT
+    / "artifacts"
+    / "resnet_finetune"
+    / "intersection2npc_resnet18_photoaug"
+    / "best.pt"
+)
 SCRIPT_VEHICLE_DYNAMICS_SOURCE: str | None = "carla_calibrated"
 SCRIPT_VEHICLE_DYNAMICS_MANIFEST: str | None = str(
     _REPO_ROOT
@@ -393,6 +400,8 @@ SCRIPT_VEHICLE_DYNAMICS_MANIFEST: str | None = str(
 SCRIPT_ROUTE_SCORE_THRESHOLD_MANIFEST: str | None = None
 SCRIPT_STAGE1_RESUME_CHECKPOINT: str | None = None
 SCRIPT_FORMAL_RESUME_CHECKPOINT: str | None = None
+SCRIPT_SMOKE_MODE = False
+SCRIPT_SMOKE_TOTAL_TIMESTEPS = 2_000
 SCRIPT_TRAIN_OVERRIDES = {
     # Start formal recurrent runs from a fresh policy checkpoint.
     "run_name": None,
@@ -402,6 +411,7 @@ SCRIPT_TRAIN_OVERRIDES = {
     "use_lstm": True,
     "lstm_cell_size": 64,
     "recurrent_sequence_length": 32,
+    "resnet_pretrained_checkpoint": SCRIPT_RESNET_PRETRAINED_CHECKPOINT,
     "rollout_length": 128,
     "num_candidates": 5,
     "candidate_horizon": 96,
@@ -536,6 +546,8 @@ def build_script_argv(argv: list[str]) -> list[str]:
         overrides["route_score_threshold_manifest"] = str(SCRIPT_ROUTE_SCORE_THRESHOLD_MANIFEST)
     if SCRIPT_FRAMESTACK is not None:
         overrides["frame_stack"] = int(SCRIPT_FRAMESTACK)
+    if SCRIPT_SMOKE_MODE:
+        overrides["total_timesteps"] = int(SCRIPT_SMOKE_TOTAL_TIMESTEPS)
     run_name = overrides.pop("run_name", None)
     resume_requested = _script_resume_requested(overrides)
     run_name = _resolve_right_click_run_name(
@@ -546,6 +558,8 @@ def build_script_argv(argv: list[str]) -> list[str]:
         requested_run_name=run_name,
         resume_requested=resume_requested,
     )
+    if SCRIPT_SMOKE_MODE and run_name:
+        run_name = f"{run_name}_lstm_smoke"
 
     cli_args = [
         argv[0],
@@ -607,6 +621,24 @@ def apply_script_defaults(argv: list[str] | None = None) -> list[str]:
     return resolved_argv
 
 
+def _resolved_argv_value(resolved_argv: list[str], flag: str) -> str | None:
+    try:
+        return resolved_argv[resolved_argv.index(flag) + 1]
+    except (ValueError, IndexError):
+        return None
+
+
+def _validate_right_click_resnet_checkpoint(resolved_argv: list[str]) -> None:
+    checkpoint = _resolved_argv_value(resolved_argv, "--resnet-pretrained-checkpoint")
+    if checkpoint is None:
+        return
+    checkpoint_path = Path(checkpoint).expanduser().resolve()
+    if not checkpoint_path.is_file():
+        raise FileNotFoundError(
+            f"ResNet pretrained checkpoint not found: {checkpoint_path}"
+        )
+
+
 if __name__ == '__main__':
     original_argv = list(sys.argv)
     resolved_argv = apply_script_defaults()
@@ -627,6 +659,22 @@ if __name__ == '__main__':
                 int(SCRIPT_FRAMESTACK),
             )
         )
+        print(f"Smoke mode: {SCRIPT_SMOKE_MODE}")
+        print(f"Resolved total timesteps: {_resolved_argv_value(resolved_argv, '--total-timesteps')}")
+        print(f"Use LSTM: {'--use-lstm' in resolved_argv and '--no-use-lstm' not in resolved_argv}")
+        print(f"LSTM cell size: {_resolved_argv_value(resolved_argv, '--lstm-cell-size')}")
+        print(
+            "Recurrent sequence length: "
+            f"{_resolved_argv_value(resolved_argv, '--recurrent-sequence-length')}"
+        )
+        print(
+            "ResNet pretrained checkpoint: "
+            f"{_resolved_argv_value(resolved_argv, '--resnet-pretrained-checkpoint')}"
+        )
+        print(
+            "Resume checkpoint: "
+            f"{_resolved_argv_value(resolved_argv, '--resume')}"
+        )
         if "--run-name" in resolved_argv:
             run_name = resolved_argv[resolved_argv.index("--run-name") + 1]
             print("Resolved run output:", f"logs/cleanrl_mappo/{run_name}")
@@ -635,4 +683,5 @@ if __name__ == '__main__':
             if resume_path.parent.name == "checkpoints":
                 print("Resolved run output:", str(resume_path.parent.parent))
         print("Resolved argv:", " ".join(resolved_argv))
+        _validate_right_click_resnet_checkpoint(resolved_argv)
     main()
