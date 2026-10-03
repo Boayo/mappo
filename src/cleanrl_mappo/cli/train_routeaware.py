@@ -648,6 +648,16 @@ def parse_args() -> MAPPOConfig:
     parser.add_argument('--target-speed-min-mps', type=float, default=defaults.target_speed_min_mps)
     parser.add_argument('--tesla-target-speed-max-mps', type=float, default=defaults.tesla_target_speed_max_mps)
     parser.add_argument('--carlacola-target-speed-max-mps', type=float, default=defaults.carlacola_target_speed_max_mps)
+    accel_group = parser.add_mutually_exclusive_group()
+    accel_group.add_argument(
+        '--target-speed-max-accel-mps2', type=float,
+        default=defaults.target_speed_max_accel_mps2,
+        help='positive target-speed acceleration cap in m/s^2',
+    )
+    accel_group.add_argument(
+        '--target-speed-uncapped-accel', action='store_true',
+        help='use each vehicle a_max without an additional positive acceleration cap',
+    )
     parser.add_argument('--route-follower-speed-kp', type=float, default=defaults.route_follower_speed_kp)
     parser.add_argument('--route-follower-max-throttle', type=float, default=defaults.route_follower_max_throttle)
     parser.add_argument('--route-follower-max-brake', type=float, default=defaults.route_follower_max_brake)
@@ -792,6 +802,9 @@ def parse_args() -> MAPPOConfig:
     config.target_speed_min_mps = args.target_speed_min_mps
     config.tesla_target_speed_max_mps = args.tesla_target_speed_max_mps
     config.carlacola_target_speed_max_mps = args.carlacola_target_speed_max_mps
+    config.target_speed_max_accel_mps2 = (
+        None if args.target_speed_uncapped_accel else args.target_speed_max_accel_mps2
+    )
     config.route_follower_speed_kp = args.route_follower_speed_kp
     config.route_follower_max_throttle = args.route_follower_max_throttle
     config.route_follower_max_brake = args.route_follower_max_brake

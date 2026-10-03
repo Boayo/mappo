@@ -1,0 +1,56 @@
+"""Right-click Intersection training without the additional acceleration cap.
+
+Reuse the formal frozen-ResNet/shared-critic launcher, including its 800,000
+step fresh-run default and crash supervisor. Vehicle a_max, braking and target
+speed limits still apply. --dry-run prints the command without starting CARLA.
+"""
+
+import argparse
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import List
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+for _path in (str(_REPO_ROOT), str(_REPO_ROOT / "src"), str(_REPO_ROOT / "scripts")):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+import train_mappo_routeaware as routeaware_launcher  # noqa: E402
+import train_intersection2npc_mappo_offline_resnet as established  # noqa: E402
+
+
+def build_command(args: argparse.Namespace) -> List[str]:
+    previous_scene = routeaware_launcher.SCRIPT_SCENE_KEY
+    try:
+        routeaware_launcher.SCRIPT_SCENE_KEY = "intersection2npc"
+        command = established.build_command(args)
+    finally:
+        routeaware_launcher.SCRIPT_SCENE_KEY = previous_scene
+
+    while "--target-speed-max-accel-mps2" in command:
+        index = command.index("--target-speed-max-accel-mps2")
+        del command[index:index + 2]
+    if "--target-speed-uncapped-accel" not in command:
+        command.append("--target-speed-uncapped-accel")
+    if not args.resume:
+        established._set_option(
+            command, "--run-name",
+            "intersection2npc_sharedcritic_uncapped_accel_"
+            + datetime.now().strftime("%Y%m%d_%H%M%S_%f"),
+        )
+    return command
+
+
+def main() -> None:
+    args = established.parse_args()
+    command = build_command(args)
+    print("Intersection acceleration: vehicle a_max only (no additional cap)", flush=True)
+    print("Resolved training command:", " ".join(command), flush=True)
+    if args.execute:
+        established._run_supervised(command, max(0, int(args.max_auto_restarts)))
+
+
+if __name__ == "__main__":
+    main()
