@@ -63,7 +63,7 @@ def _without_run_name(command):
     return command
 
 
-def test_uncapped_launcher_only_changes_cap_and_run_name(monkeypatch, tmp_path):
+def test_uncapped_launcher_only_changes_scoring_cap_and_run_name(monkeypatch, tmp_path):
     args = _launcher_args(monkeypatch, tmp_path)
     assert args.resume == ""
     assert args.total_timesteps == 800_000
@@ -73,7 +73,26 @@ def test_uncapped_launcher_only_changes_cap_and_run_name(monkeypatch, tmp_path):
     assert "--resume" not in command
     assert launcher.established._option_value(command, "--run-name").startswith(
         "intersection2npc_sharedcritic_uncapped_accel_")
+    for flag in (
+        "--router-goal-progress-weight", "--router-heading-alignment-weight",
+        "--router-launch-turn-penalty-weight", "--router-anchor-deviation-penalty-weight",
+        "--route-center-deviation-penalty-weight",
+    ):
+        assert float(launcher.established._option_value(command, flag)) == 0.0
+        launcher.established._set_option(reference, flag, "0.0")
+    launcher.established._enable_flag(
+        reference, "--no-route-score-gate-enabled", "--route-score-gate-enabled")
     assert _without_run_name(command) == _without_run_name(reference) + ["--target-speed-uncapped-accel"]
+    assert "--use-lstm" in command
+    assert "--no-use-lstm" not in command
+    assert launcher.established._option_value(command, "--lstm-cell-size") == "64"
+    assert launcher.established._option_value(command, "--recurrent-sequence-length") == "32"
+    assert launcher.established._option_value(command, "--resnet-pretrained-checkpoint") == args.pretrained_checkpoint
+    assert launcher.established._option_value(command, "--resnet-online-mode") == "frozen"
+    assert launcher.established._option_value(command, "--offline-critic-mode") == "shared_ppo"
+    for flag in ("--share-frozen-resnet-backbone", "--frozen-resnet-feature-cache",
+                 "--no-route-feasibility-filter-enabled", "--no-route-score-gate-enabled"):
+        assert flag in command
     monkeypatch.setattr(launcher.routeaware_launcher, "SCRIPT_SCENE_KEY", "tjunction2npc")
     pinned = launcher.build_command(args)
     assert _without_run_name(pinned) == _without_run_name(command)

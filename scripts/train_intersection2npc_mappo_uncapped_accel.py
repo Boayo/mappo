@@ -1,8 +1,10 @@
-"""Right-click Intersection training without the additional acceleration cap.
+"""Right-click Critic-only Intersection training without the extra accel cap.
 
 Reuse the formal frozen-ResNet/shared-critic launcher, including its 800,000
 step fresh-run default and crash supervisor. Vehicle a_max, braking and target
 speed limits still apply. --dry-run prints the command without starting CARLA.
+Candidate selection uses only the shared trajectory Critic score; auxiliary
+route-score weights are zero. MAPPO's actor and centralized critic still train.
 """
 
 import argparse
@@ -21,6 +23,15 @@ import train_mappo_routeaware as routeaware_launcher  # noqa: E402
 import train_intersection2npc_mappo_offline_resnet as established  # noqa: E402
 
 
+CRITIC_ONLY_SCORE_WEIGHTS = {
+    "router_goal_progress_weight": 0.0,
+    "router_heading_alignment_weight": 0.0,
+    "router_launch_turn_penalty_weight": 0.0,
+    "router_anchor_deviation_penalty_weight": 0.0,
+    "route_center_deviation_penalty_weight": 0.0,
+}
+
+
 def build_command(args: argparse.Namespace) -> List[str]:
     previous_scene = routeaware_launcher.SCRIPT_SCENE_KEY
     try:
@@ -28,6 +39,10 @@ def build_command(args: argparse.Namespace) -> List[str]:
         command = established.build_command(args)
     finally:
         routeaware_launcher.SCRIPT_SCENE_KEY = previous_scene
+
+    for key, value in CRITIC_ONLY_SCORE_WEIGHTS.items():
+        established._set_option(command, "--" + key.replace("_", "-"), str(value))
+    established._enable_flag(command, "--no-route-score-gate-enabled", "--route-score-gate-enabled")
 
     while "--target-speed-max-accel-mps2" in command:
         index = command.index("--target-speed-max-accel-mps2")
@@ -46,6 +61,7 @@ def build_command(args: argparse.Namespace) -> List[str]:
 def main() -> None:
     args = established.parse_args()
     command = build_command(args)
+    print("Intersection candidate scoring: shared Critic only (five auxiliary weights = 0)", flush=True)
     print("Intersection acceleration: vehicle a_max only (no additional cap)", flush=True)
     print("Resolved training command:", " ".join(command), flush=True)
     if args.execute:
