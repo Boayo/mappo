@@ -47,13 +47,22 @@ def test_training_acceleration_cli_rejects_invalid_cap(monkeypatch, cap):
 
 def _launcher_args(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", ["launcher", "--dry-run"])
-    args = launcher.established.parse_args()
+    args = launcher.parse_args()
     # Command-building validates existence only; these are not loaded as models.
     for name in ("pretrained_checkpoint", "shared_ppo_critic_manifest", "critic_dynamics_manifest"):
         path = tmp_path / name
         path.write_text("{}", encoding="utf-8")
         setattr(args, name, str(path))
     return args
+
+
+def test_direct_launcher_forces_800k_without_an_explicit_cli_override(monkeypatch):
+    monkeypatch.setattr(launcher.established, "RIGHT_CLICK_TOTAL_TIMESTEPS", 2_000)
+    monkeypatch.setattr(sys, "argv", ["launcher", "--dry-run"])
+    assert launcher.parse_args().total_timesteps == 800_000
+
+    monkeypatch.setattr(sys, "argv", ["launcher", "--total-timesteps", "123456", "--dry-run"])
+    assert launcher.parse_args().total_timesteps == 123456
 
 
 def _without_run_name(command):
@@ -82,6 +91,7 @@ def test_uncapped_launcher_only_changes_scoring_cap_and_run_name(monkeypatch, tm
         launcher.established._set_option(reference, flag, "0.0")
     launcher.established._enable_flag(
         reference, "--no-route-score-gate-enabled", "--route-score-gate-enabled")
+    launcher.established._set_option(reference, "--total-timesteps", str(args.total_timesteps))
     assert _without_run_name(command) == _without_run_name(reference) + ["--target-speed-uncapped-accel"]
     assert "--use-lstm" in command
     assert "--no-use-lstm" not in command
