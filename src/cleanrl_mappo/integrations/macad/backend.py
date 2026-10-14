@@ -307,7 +307,7 @@ class LegacyMACADBackend:
     ) -> None:
         """Apply evaluation-only NPC control without rebuilding scene metadata."""
         policy = str(evaluation_policy).strip().lower()
-        if policy not in {"mappo", "random_strategy", "optimal_strategy"}:
+        if policy not in {"mappo", "random_strategy", "optimal_strategy", "conservative_os"}:
             raise ValueError("unsupported evaluation policy: {!r}".format(policy))
         if policy == "mappo":
             return

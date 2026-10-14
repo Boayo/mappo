@@ -91,10 +91,16 @@ AKD_YAW_RATE_THRESHOLD = 0.35
 AKD_EPISODE_THRESHOLD = 0.10
 ROLE_WINDOW_SECONDS = 2.5
 HEAVY_VEHICLE_TYPES = frozenset({'carlacola', 'firetruck'})
+from cleanrl_mappo.core.conservative_os import (
+    ConservativeOS, Settings as ConservativeOSSettings,
+    IMPLEMENTATION_VERSION as CONSERVATIVE_OS_IMPLEMENTATION_VERSION,
+)
+
 SUPPORTED_EVALUATION_POLICIES = (
     'mappo',
     'random_strategy',
     'optimal_strategy',
+    'conservative_os',
 )
 RANDOM_STRATEGY_IMPLEMENTATION_VERSION = 'amacollision_discrete_v1'
 OPTIMAL_STRATEGY_IMPLEMENTATION_VERSION = 'basic_agent_role_speed_limited_v2'
@@ -591,6 +597,8 @@ def _default_output_dir(
         )
         if policy == 'random_strategy':
             return policy_root / RANDOM_STRATEGY_IMPLEMENTATION_VERSION
+        if policy == 'conservative_os':
+            return policy_root / CONSERVATIVE_OS_IMPLEMENTATION_VERSION
         return policy_root / OPTIMAL_STRATEGY_IMPLEMENTATION_VERSION
     mapping = dict(evaluation_vehicle_blueprints or {})
     if not mapping:
@@ -834,6 +842,14 @@ def _print_target_speed_sanity(config: MAPPOConfig) -> None:
 
 
 def _write_eval_run_config(path: Path, payload: Dict[str, Any]) -> None:
+    if payload.get('evaluation_policy') == 'conservative_os':
+        from dataclasses import asdict
+        payload = dict(payload)
+        payload['conservative_os_implementation_version'] = CONSERVATIVE_OS_IMPLEMENTATION_VERSION
+        payload['conservative_os_settings'] = asdict(ConservativeOSSettings())
+        payload['baseline_definition'] = 'Custom Ego-priority navigation; not AMACollision OS reproduction'
+        payload['physical_time_source'] = 'CARLA snapshot timestamps in conservative_os_traces and physical_episode_duration_s'
+        payload['target_speed_executor'] = {'mode': 'BasicAgent PID with yield/emergency override; no MAPPO acceleration cap'}
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding='utf-8')
 
 
@@ -1702,7 +1718,7 @@ def evaluate(
     bootstrap_config.__post_init__()
     optimal_strategy_target_speeds_kmh = (
         _optimal_strategy_target_speeds_kmh(bootstrap_config)
-        if evaluation_policy == 'optimal_strategy'
+        if evaluation_policy in ('optimal_strategy', 'conservative_os')
         else {}
     )
     print(
@@ -1790,6 +1806,10 @@ def evaluate(
         optimal_strategy_target_speeds_kmh,
     )
     recovery_state: Optional[Dict[str, Any]] = None
+    if evaluation_policy == 'conservative_os':
+        from dataclasses import asdict
+        expected_state_signature['conservative_os_implementation_version'] = CONSERVATIVE_OS_IMPLEMENTATION_VERSION
+        expected_state_signature['conservative_os_settings'] = asdict(ConservativeOSSettings())
     if resume_evaluation and evaluation_state_path.is_file():
         recovery_state = _load_evaluation_state(evaluation_state_path)
         if recovery_state.get('signature') != expected_state_signature:
@@ -2157,6 +2177,7 @@ def evaluate(
             'goal': [],
         }
         optimal_strategy_agents: Optional[Dict[str, Any]] = None
+        conservative_controller = None
 
         if recovery_state is not None:
             recovered_agent_stats = recovery_state.get('agent_stats', {})
@@ -2185,7 +2206,7 @@ def evaluate(
             else:
                 obs_dict, meta = env.reset()
                 _set_evaluation_episode_limit(env, evaluation_max_episode_steps)
-            if evaluation_policy == 'optimal_strategy':
+            if evaluation_policy in ('optimal_strategy', 'conservative_os'):
                 # CARLA recreates the actor objects on every reset, so the
                 # AMACollision BasicAgents must be rebuilt per episode.  The
                 # endpoint is copied from the current environment unchanged.
@@ -2194,6 +2215,11 @@ def evaluate(
                     config.controlled_agents,
                     optimal_strategy_target_speeds_kmh,
                 )
+                if evaluation_policy == 'conservative_os':
+                    conservative_controller = ConservativeOS(
+                        raw_env, optimal_strategy_agents, optimal_strategy_target_speeds_kmh,
+                        output_root, episode,
+                    )
             if generator is not None:
                 generator.reset_anchor_state()
             episode_t_max = int(getattr(env, '_max_env_steps', config.max_episode_steps))
@@ -2384,9 +2410,13 @@ def evaluate(
                                 'optimal_strategy BasicAgents were not initialized '
                                 'for the current episode'
                             )
+                        if evaluation_policy == 'conservative_os':
+                            conservative_controls = conservative_controller.controls(config.ego_agent_id)
                         baseline_actions = [
                             vehicle_control_to_action(
-                                optimal_strategy_agents[agent_id].run_step()
+                                conservative_controls[agent_id]
+                                if evaluation_policy == 'conservative_os'
+                                else optimal_strategy_agents[agent_id].run_step()
                             )
                             for agent_id in config.controlled_agents
                         ]
@@ -2509,6 +2539,8 @@ def evaluate(
                     actor_reset_mask = 1.0 - done_agents.to(torch.float32)
                     critic_reset_mask = torch.ones(1, device=device)
                 step_count += 1
+                if conservative_controller is not None:
+                    conservative_controller.record_step(step_count)
                 ego_info = info_dict.get(config.ego_agent_id, {}) or {}
                 # Include the collision step itself, but never include behavior
                 # observed after the first target collision even if a backend
@@ -2988,8 +3020,18 @@ def evaluate(
                 'signal_phase_offset_s': float(episode_scenario_instance.get('signal_phase_offset_s', 0.0)),
                 'signal_initial_pattern_shift': int(episode_scenario_instance.get('signal_initial_pattern_shift', 0)),
             }
+            if conservative_controller is not None:
+                row.update(conservative_controller.episode_metrics())
+                row['physical_first_collision_observed_s'] = (
+                    row['physical_episode_duration_s'] if row['cr_flag'] > 0 else None
+                )
             for agent_id in config.controlled_agents:
                 agent_spec = spec_lookup[agent_id]
+                if conservative_controller is not None:
+                    row[agent_id + '_conservative_timeout'] = int(
+                        step_count >= evaluation_max_episode_steps
+                        and goal_flag[agent_id] <= 0 and collision_any_flag[agent_id] <= 0
+                    )
                 vehicle_type = agent_spec.vehicle_type
                 row[f'{agent_id}_vehicle_type'] = vehicle_type
                 row[f'{agent_id}_blueprint'] = agent_spec.blueprint
@@ -3715,6 +3757,22 @@ def evaluate(
             _as_float(row.get(f'{config.ego_agent_id}_road_consistent_behavior_ratio', 0.0))
             for row in paper_rows
         )
+        if evaluation_policy == 'conservative_os':
+            summary['conservative_os_implementation_version'] = CONSERVATIVE_OS_IMPLEMENTATION_VERSION
+            summary['mean_physical_episode_duration_s'] = mean(
+                _as_float(row.get('physical_episode_duration_s')) for row in episode_rows
+            )
+            summary['mean_physical_first_collision_observed_s_on_hit'] = _mean_or_none(
+                _as_float(row['physical_first_collision_observed_s'])
+                for row in episode_rows if row.get('physical_first_collision_observed_s') is not None
+            )
+            for agent_id in config.controlled_agents:
+                summary[agent_id + '_mean_conservative_wait_s'] = mean(
+                    _as_float(row.get(agent_id + '_conservative_wait_s')) for row in episode_rows
+                )
+                summary[agent_id + '_conservative_timeout_rate'] = mean(
+                    _as_float(row.get(agent_id + '_conservative_timeout')) for row in episode_rows
+                )
         summary[f'{config.ego_agent_id}_road_consistency_valid_coverage'] = _sample_coverage_from_rows(
             paper_rows,
             f'{config.ego_agent_id}_road_consistency_valid_samples',
