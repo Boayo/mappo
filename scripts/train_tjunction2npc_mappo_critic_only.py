@@ -1,4 +1,4 @@
-"""Right-click fresh T-junction training with swapped NPC routes and a 2.5 cap.
+"""Right-click swapped-route T-junction training with 0-10 m/s targets.
 
 Reuse the Intersection Critic-only experiment: offline-fine-tuned frozen
 ResNet18, LSTM, shared trajectory Critic, zero auxiliary scoring weights,
@@ -6,6 +6,7 @@ and the established optimizer, Router and controller settings. The existing
 T-junction Router-follow ablation is intentionally a separate experiment.
 The ResNet weights are transferred from the Intersection photoaug pretrain.
 Only NPC start/end positions are exchanged; current Ego geometry is preserved.
+Positive acceleration uses each vehicle's a_max with no extra acceleration cap.
 """
 
 import sys
@@ -23,7 +24,8 @@ import train_intersection2npc_mappo_critic_only as established
 
 
 RIGHT_CLICK_SCENE_KEY = "tjunction2npc_swaproutes"
-RIGHT_CLICK_TARGET_SPEED_MAX_ACCEL_MPS2 = 2.5
+RIGHT_CLICK_TARGET_SPEED_MIN_MPS = 0.0
+RIGHT_CLICK_TARGET_SPEED_MAX_MPS = 10.0
 RIGHT_CLICK_MAX_EPISODE_STEPS = 200
 
 
@@ -41,13 +43,18 @@ def build_command(args):
     scene = resolve_scene_preset(RIGHT_CLICK_SCENE_KEY)
     _set_option(command, "--env-id", scene.env_id)
     _set_option(command, "--max-episode-steps", str(RIGHT_CLICK_MAX_EPISODE_STEPS))
-    # Explicitly cap both generated candidate dynamics and executed controls;
-    # do not depend on the generic default or an inherited uncapped flag.
+    # Prediction and execution share these bounds and acceleration settings.
+    _set_option(command, "--target-speed-min-mps", str(RIGHT_CLICK_TARGET_SPEED_MIN_MPS))
+    for vehicle in ("tesla", "carlacola"):
+        _set_option(command, "--" + vehicle + "-target-speed-max-mps", str(RIGHT_CLICK_TARGET_SPEED_MAX_MPS))
+    while "--target-speed-max-accel-mps2" in command:
+        index = command.index("--target-speed-max-accel-mps2")
+        del command[index:index + 2]
     command = [value for value in command if value != "--target-speed-uncapped-accel"]
-    _set_option(command, "--target-speed-max-accel-mps2", str(RIGHT_CLICK_TARGET_SPEED_MAX_ACCEL_MPS2))
+    command.append("--target-speed-uncapped-accel")
     _set_option(
         command, "--run-name",
-        "tjunction2npc_swaproutes_critic_only_lstm_capped_accel_"
+        "tjunction2npc_swaproutes_critic_only_lstm_speed10_uncapped_accel_"
         + datetime.now().strftime("%Y%m%d_%H%M%S_%f"),
     )
     return command
@@ -63,8 +70,11 @@ def main():
     print("Fresh swapped-route T-junction MAPPO: Critic-only, frozen fine-tuned ResNet18, LSTM", flush=True)
     print("NPC routes exchanged: car2/Carlacola on the original left route; car3/Tesla on the original right route; current Ego preserved", flush=True)
     print("Soft scoring weights:", established.CRITIC_ONLY_SCORE_WEIGHTS, flush=True)
+    print("NPC target speed range: 0-10 m/s for Tesla and Carlacola", flush=True)
+    print("Positive acceleration limit: vehicle a_max only (no extra cap)", flush=True)
     for flag in (
-        "--env-id", "--total-timesteps", "--max-episode-steps", "--target-speed-max-accel-mps2",
+        "--env-id", "--total-timesteps", "--max-episode-steps",
+        "--target-speed-min-mps", "--tesla-target-speed-max-mps", "--carlacola-target-speed-max-mps",
         "--resnet-pretrained-checkpoint", "--resnet-online-mode",
         "--lstm-cell-size", "--recurrent-sequence-length",
         "--shared-ppo-critic-manifest", "--critic-dynamics-manifest",
