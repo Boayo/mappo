@@ -1,6 +1,7 @@
 """Guard swapped-route Critic-only training with 0-10 m/s uncapped targets."""
 
 import sys
+import os
 import ast
 import runpy
 from types import SimpleNamespace
@@ -83,6 +84,43 @@ def test_inherited_acceleration_cap_is_removed(monkeypatch):
     command = launcher.build_command(launcher.parse_args(["--dry-run"]))
     assert "--target-speed-max-accel-mps2" not in command
     assert command.count("--target-speed-uncapped-accel") == 1
+
+
+def test_carla_server_configured_for_training_children(monkeypatch, tmp_path):
+    monkeypatch.setenv("CARLA_SERVER", "stale-startup-path")
+    server = tmp_path / "CarlaUE4.sh"
+    server.write_text("#!/bin/sh\n", encoding="utf-8")
+    assert launcher.configure_carla_server(server) == str(server.resolve())
+    assert os.environ["CARLA_SERVER"] == str(server.resolve())
+
+
+def test_missing_carla_script_fails_before_training(monkeypatch, tmp_path):
+    monkeypatch.delenv("CARLA_SERVER", raising=False)
+    with pytest.raises(FileNotFoundError, match="RIGHT_CLICK_CARLA_SERVER"):
+        launcher.configure_carla_server(tmp_path / "missing.sh")
+    assert "CARLA_SERVER" not in os.environ
+
+
+def test_main_sets_carla_environment_before_command_and_supervisor(monkeypatch, tmp_path):
+    server = tmp_path / "CarlaUE4.sh"
+    server.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.delenv("CARLA_SERVER", raising=False)
+    monkeypatch.setattr(launcher, "RIGHT_CLICK_CARLA_SERVER", str(server))
+    args = launcher.parse_args([])
+    monkeypatch.setattr(launcher, "parse_args", lambda: args)
+    events = []
+    def build(args):
+        assert os.environ["CARLA_SERVER"] == str(server.resolve())
+        events.append("build")
+        return [sys.executable, "--run-name", "test", "--log-dir", str(tmp_path)]
+    def supervise(command, restarts):
+        assert os.environ["CARLA_SERVER"] == str(server.resolve())
+        assert restarts == 5
+        events.append("supervise")
+    monkeypatch.setattr(launcher, "build_command", build)
+    monkeypatch.setattr(helpers, "_run_supervised", supervise)
+    launcher.main()
+    assert events == ["build", "supervise"]
 
 
 def test_swapped_routes_preserve_ego_and_vehicle_configs(monkeypatch):

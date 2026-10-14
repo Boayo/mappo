@@ -10,6 +10,7 @@ Positive acceleration uses each vehicle's a_max with no extra acceleration cap.
 """
 
 import sys
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -27,12 +28,28 @@ RIGHT_CLICK_SCENE_KEY = "tjunction2npc_swaproutes"
 RIGHT_CLICK_TARGET_SPEED_MIN_MPS = 0.0
 RIGHT_CLICK_TARGET_SPEED_MAX_MPS = 10.0
 RIGHT_CLICK_MAX_EPISODE_STEPS = 200
+# Explicit startup path for IDE/right-click runs without a shell export.
+RIGHT_CLICK_CARLA_SERVER = "/home/simplexity/CARLA_0.9.13/CarlaUE4.sh"
 
 
 def parse_args(argv=None):
     # The established defaults start fresh, use 800,000 steps and LSTM 64/32,
     # and expose the pretrained checkpoint and shared-Critic asset arguments.
     return established.parse_args(argv)
+
+
+def configure_carla_server(configured):
+    """Set the launcher's environment before runtime imports/child creation."""
+    server = Path(configured).expanduser()
+    if not server.is_file():
+        raise FileNotFoundError(
+            "CARLA startup script not found: {}. Set RIGHT_CLICK_CARLA_SERVER "
+            "to the existing CarlaUE4.sh path.".format(server)
+        )
+    resolved = str(server.resolve())
+    os.environ["CARLA_SERVER"] = resolved
+    print("Training CARLA_SERVER:", resolved, flush=True)
+    return resolved
 
 
 def build_command(args):
@@ -62,6 +79,10 @@ def build_command(args):
 
 def main():
     args = parse_args()
+    if not args.dry_run:
+        # The supervisor copies os.environ for its training child. Configure
+        # before importing the CARLA runtime or starting that child process.
+        configure_carla_server(RIGHT_CLICK_CARLA_SERVER)
     command = build_command(args)
     from train_intersection2npc_mappo_offline_resnet import (
         _option_value, _run_dir_from_command, _run_supervised,
