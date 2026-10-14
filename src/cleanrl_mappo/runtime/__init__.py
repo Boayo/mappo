@@ -20,6 +20,10 @@ _AVAILABLE_ENVS = {
         "entry_point": "cleanrl_mappo.runtime.envs:Town03I3C2_measure_continuous",
         "description": "Observable 3 way intersection with 2 NPCs in Town03, continuous action",
     },
+    "Town03I3C2_swaproutes_measure_continuous-v0": {
+        "entry_point": "cleanrl_mappo.runtime.envs:Town03I3C2_swaproutes_measure_continuous",
+        "description": "Current T-junction geometry with only NPC start/end routes exchanged",
+    },
     "Town03I3C2_car2assist_measure_continuous-v0": {
         "entry_point": "cleanrl_mappo.runtime.envs:Town03I3C2_car2assist_measure_continuous",
         "description": "Observable 3 way intersection with 2 NPCs in Town03, car2 assist geometry",

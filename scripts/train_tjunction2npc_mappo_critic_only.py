@@ -1,10 +1,11 @@
-"""Right-click fresh T-junction Critic-only MAPPO training with a 2.5 accel cap.
+"""Right-click fresh T-junction training with swapped NPC routes and a 2.5 cap.
 
 Reuse the Intersection Critic-only experiment: offline-fine-tuned frozen
 ResNet18, LSTM, shared trajectory Critic, zero auxiliary scoring weights,
 and the established optimizer, Router and controller settings. The existing
 T-junction Router-follow ablation is intentionally a separate experiment.
 The ResNet weights are transferred from the Intersection photoaug pretrain.
+Only NPC start/end positions are exchanged; current Ego geometry is preserved.
 """
 
 import sys
@@ -21,8 +22,9 @@ for _path in (str(_THIS_FILE.parent), str(_REPO_ROOT), str(_REPO_ROOT / "src")):
 import train_intersection2npc_mappo_critic_only as established
 
 
-RIGHT_CLICK_SCENE_KEY = "tjunction2npc"
+RIGHT_CLICK_SCENE_KEY = "tjunction2npc_swaproutes"
 RIGHT_CLICK_TARGET_SPEED_MAX_ACCEL_MPS2 = 2.5
+RIGHT_CLICK_MAX_EPISODE_STEPS = 200
 
 
 def parse_args(argv=None):
@@ -38,13 +40,14 @@ def build_command(args):
     command = list(established.build_command(args))
     scene = resolve_scene_preset(RIGHT_CLICK_SCENE_KEY)
     _set_option(command, "--env-id", scene.env_id)
+    _set_option(command, "--max-episode-steps", str(RIGHT_CLICK_MAX_EPISODE_STEPS))
     # Explicitly cap both generated candidate dynamics and executed controls;
     # do not depend on the generic default or an inherited uncapped flag.
     command = [value for value in command if value != "--target-speed-uncapped-accel"]
     _set_option(command, "--target-speed-max-accel-mps2", str(RIGHT_CLICK_TARGET_SPEED_MAX_ACCEL_MPS2))
     _set_option(
         command, "--run-name",
-        "tjunction2npc_critic_only_lstm_capped_accel_"
+        "tjunction2npc_swaproutes_critic_only_lstm_capped_accel_"
         + datetime.now().strftime("%Y%m%d_%H%M%S_%f"),
     )
     return command
@@ -57,10 +60,11 @@ def main():
         _option_value, _run_dir_from_command, _run_supervised,
     )
 
-    print("Fresh T-junction MAPPO: Critic-only, frozen fine-tuned ResNet18, LSTM", flush=True)
+    print("Fresh swapped-route T-junction MAPPO: Critic-only, frozen fine-tuned ResNet18, LSTM", flush=True)
+    print("NPC routes exchanged: car2/Carlacola on the original left route; car3/Tesla on the original right route; current Ego preserved", flush=True)
     print("Soft scoring weights:", established.CRITIC_ONLY_SCORE_WEIGHTS, flush=True)
     for flag in (
-        "--env-id", "--total-timesteps", "--target-speed-max-accel-mps2",
+        "--env-id", "--total-timesteps", "--max-episode-steps", "--target-speed-max-accel-mps2",
         "--resnet-pretrained-checkpoint", "--resnet-online-mode",
         "--lstm-cell-size", "--recurrent-sequence-length",
         "--shared-ppo-critic-manifest", "--critic-dynamics-manifest",

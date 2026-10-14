@@ -16,6 +16,11 @@ SCENE_PRESETS = {
         env_id="Town03I3C2_measure_continuous-v0",
         label="T-junction 2NPC",
     ),
+    "tjunction2npc_swaproutes": ScenePreset(
+        key="tjunction2npc_swaproutes",
+        env_id="Town03I3C2_swaproutes_measure_continuous-v0",
+        label="T-junction 2NPC (only NPC routes exchanged)",
+    ),
     "tjunction2npc_car2assist": ScenePreset(
         key="tjunction2npc_car2assist",
         env_id="Town03I3C2_car2assist_measure_continuous-v0",

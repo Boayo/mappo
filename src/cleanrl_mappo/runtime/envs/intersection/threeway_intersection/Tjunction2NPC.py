@@ -7,10 +7,12 @@ early_terminate_on_collision: false
 '''
 import math
 import time
+from copy import deepcopy
 import numpy as np
 import matplotlib.pyplot as plt
 
 from cleanrl_mappo.runtime.carla.multi_env import MultiCarlaEnv
+from cleanrl_mappo.runtime.carla.scenarios import Scenarios
 from collections import defaultdict
 '''
 Enum('CameraType', ['rgb',
@@ -121,6 +123,27 @@ def build_tjunction2npc_configs(scenario_name: str = "SSUI3C_TOWN3") -> dict:
             },
         },
     }
+
+
+def build_tjunction2npc_swapped_route_configs():
+    """Swap only NPC start/end geometry, retaining each actor's vehicle config."""
+    configs = build_tjunction2npc_configs()
+    scenario = deepcopy(Scenarios.SSUI3C_TOWN3)
+    for field in ("start", "end"):
+        scenario["actors"]["car2"][field], scenario["actors"]["car3"][field] = (
+            scenario["actors"]["car3"][field], scenario["actors"]["car2"][field]
+        )
+    scenario["max_steps"] = 200
+    configs["scenarios"] = scenario
+    return configs
+
+
+class TJunction2NPCSwappedRoutes(MultiCarlaEnv):
+    """Current Ego geometry with Carlacola/Tesla exchanging complete routes."""
+
+    def __init__(self):
+        self.configs = build_tjunction2npc_swapped_route_configs()
+        super(TJunction2NPCSwappedRoutes, self).__init__(self.configs)
 
 
 class TJunction2NPC(MultiCarlaEnv):

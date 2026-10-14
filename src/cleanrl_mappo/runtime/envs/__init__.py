@@ -7,6 +7,8 @@ from cleanrl_mappo.runtime.envs.intersection.fourway_intersection.Intersection_3
     Intersection3NPCContinuous as Town03I4C3_measure_continuous
 from cleanrl_mappo.runtime.envs.intersection.threeway_intersection.Tjunction2NPC import  TJunction2NPC as Town03I3C2_measure_continuous
 from cleanrl_mappo.runtime.envs.intersection.threeway_intersection.Tjunction2NPC import \
+    TJunction2NPCSwappedRoutes as Town03I3C2_swaproutes_measure_continuous
+from cleanrl_mappo.runtime.envs.intersection.threeway_intersection.Tjunction2NPC import \
     SignalizedTJunction2NPC as Town03I3C2_signal_measure_continuous
 from cleanrl_mappo.runtime.envs.intersection.threeway_intersection.Tjunction2NPCCar2Assist import \
     TJunction2NPCCar2Assist as Town03I3C2_car2assist_measure_continuous
@@ -19,6 +21,7 @@ __all__ = [
     'Town03I4C2_measure_continuous',
     'Town03I4C3_measure_continuous',
     'Town03I3C2_measure_continuous',
+    'Town03I3C2_swaproutes_measure_continuous',
     'Town03I4C2_signal_measure_continuous',
     'Town03I3C2_signal_measure_continuous',
     'Town03I3C2_car2assist_measure_continuous',
