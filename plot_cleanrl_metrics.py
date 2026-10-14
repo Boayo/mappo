@@ -8,6 +8,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+import matplotlib
+
+# Use a non-interactive backend so plotting works on servers without a GUI.
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 
