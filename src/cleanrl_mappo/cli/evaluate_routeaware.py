@@ -395,6 +395,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--eval-start-jitter-yaw-deg', type=float, default=0.0)
     parser.add_argument('--eval-start-jitter-seed', type=int, default=1)
     parser.add_argument(
+        '--ego-initial-speed-mps', type=float, default=None,
+        help='Evaluation-only Ego spawn speed in m/s; leaves Ego target speed unchanged.',
+    )
+    parser.add_argument(
         '--force-eval-tesla-target-speed-mps',
         type=float,
         default=None,
@@ -450,6 +454,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--greedy', dest='greedy', action='store_true', help='Use actor mean action selection')
     parser.add_argument('--stochastic', dest='greedy', action='store_false', help='Use Gaussian sampling action selection')
     parser.add_argument(
+        '--eval-router-temperature', type=_positive_router_temperature, default=None,
+        help='Override candidate sampling temperature for evaluation only; omitted uses checkpoint evaluation settings.',
+    )
+    parser.add_argument(
         '--terminate-on-collision-to-ego',
         dest='terminate_on_collision_to_ego',
         action='store_true',
@@ -478,6 +486,17 @@ def parse_args() -> argparse.Namespace:
     parser.set_defaults(target_speed_launch_compensation_enabled=None)
     parser.set_defaults(target_speed_uncapped_accel=False)
     return parser.parse_args()
+
+
+def _positive_router_temperature(value: Any) -> float:
+    temperature = float(value)
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise argparse.ArgumentTypeError('--eval-router-temperature must be finite and positive')
+    return temperature
+
+
+def _resolve_eval_router_temperature(config: MAPPOConfig, override: Optional[float]) -> float:
+    return config.router_eval_temperature() if override is None else _positive_router_temperature(override)
 
 
 def _load_config_from_checkpoint(checkpoint: Dict[str, Any]) -> MAPPOConfig:
@@ -1519,8 +1538,16 @@ def evaluate(
     evaluation_policy: str = 'mappo',
     evaluation_max_episode_steps: int = EVALUATION_MAX_EPISODE_STEPS,
     random_strategy_seed: int = 1,
+    eval_router_temperature_override: Optional[float] = None,
+    ego_initial_speed_mps: Optional[float] = None,
 ) -> None:
+    from cleanrl_mappo.utils.ego_initial_speed import (
+        configure_ego_initial_speed, initial_speed_record, validate_initial_speed,
+    )
+    ego_initial_speed_mps = validate_initial_speed(ego_initial_speed_mps)
     evaluation_policy = normalize_evaluation_policy(evaluation_policy)
+    if eval_router_temperature_override is not None:
+        eval_router_temperature_override = _positive_router_temperature(eval_router_temperature_override)
     random_strategy_implementation_version = (
         RANDOM_STRATEGY_IMPLEMENTATION_VERSION
         if evaluation_policy == 'random_strategy'
@@ -1540,6 +1567,7 @@ def evaluate(
         or target_speed_launch_compensation_enabled is not None
         or target_speed_max_accel_mps2 is not None
         or target_speed_uncapped_accel
+        or eval_router_temperature_override is not None
     ):
         raise ValueError(
             'MAPPO-only routing/target-speed diagnostics cannot be combined with '
@@ -1569,6 +1597,10 @@ def evaluate(
             evaluation_max_episode_steps,
         )
     )
+    if ego_initial_speed_mps is not None and output_dir is None:
+        output_root = output_root.with_name(
+            output_root.name + '_ego_initial_{:g}mps'.format(ego_initial_speed_mps)
+        )
     output_root.mkdir(parents=True, exist_ok=True)
     episode_csv = output_root / 'eval_episode_metrics.csv'
     summary_csv = output_root / 'eval_summary.csv'
@@ -1597,6 +1629,7 @@ def evaluate(
             'requested_device': str(requested_device),
             'model_loaded': evaluation_policy == 'mappo',
             'eval_start_jitter': dict(jitter_config),
+            'ego_initial_speed_mps': ego_initial_speed_mps,
             'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
             'force_eval_center_candidate': bool(force_eval_center_candidate),
             'target_speed_launch_compensation_enabled': target_speed_launch_compensation_enabled,
@@ -1805,6 +1838,8 @@ def evaluate(
         bootstrap_config.target_speed_max_accel_mps2,
         optimal_strategy_target_speeds_kmh,
     )
+    if ego_initial_speed_mps is not None:
+        expected_state_signature['ego_initial_speed_mps'] = ego_initial_speed_mps
     recovery_state: Optional[Dict[str, Any]] = None
     if evaluation_policy == 'conservative_os':
         from dataclasses import asdict
@@ -1861,6 +1896,7 @@ def evaluate(
             'target_speed_executor': _target_speed_executor_payload(bootstrap_config),
             'terminate_on_collision_to_ego': bool(terminate_on_collision_to_ego),
             'resume_evaluation': bool(resume_evaluation),
+            'ego_initial_speed_mps': ego_initial_speed_mps,
             'requested_vehicle_blueprints': dict(
                 sorted(evaluation_vehicle_blueprints.items())
             ),
@@ -1878,6 +1914,7 @@ def evaluate(
         _set_eval_collision_termination(env, terminate_on_collision_to_ego)
         _set_environment_episode_counter(env, completed_episodes)
         raw_env = getattr(env, 'env', None)
+        configure_ego_initial_speed(raw_env, bootstrap_config.ego_agent_id, ego_initial_speed_mps)
         jitter_setter = getattr(raw_env, 'configure_eval_start_jitter', None)
         if callable(jitter_setter):
             jitter_setter(**jitter_config)
@@ -1935,6 +1972,7 @@ def evaluate(
                 'target_speed_executor': _target_speed_executor_payload(bootstrap_config),
                 'terminate_on_collision_to_ego': bool(terminate_on_collision_to_ego),
                 'resume_evaluation': bool(resume_evaluation),
+                'ego_initial_speed_mps': ego_initial_speed_mps,
                 'requested_vehicle_blueprints': dict(
                     sorted(evaluation_vehicle_blueprints.items())
                 ),
@@ -2088,7 +2126,8 @@ def evaluate(
             )
             generator.reset_anchor_state()
             router = RouteAwareDynamicsRouter(config=config, device=device)
-            eval_router_temperature = config.router_eval_temperature()
+            eval_router_temperature = _resolve_eval_router_temperature(config, eval_router_temperature_override)
+            print('evaluation candidate sampling temperature: {}'.format(eval_router_temperature))
             visual_feature_cache = (
                 FrozenVisualFeatureCache(model)
                 if config.frozen_resnet_feature_cache and model is not None
@@ -2206,6 +2245,9 @@ def evaluate(
             else:
                 obs_dict, meta = env.reset()
                 _set_evaluation_episode_limit(env, evaluation_max_episode_steps)
+            episode_initial_speed = initial_speed_record(
+                raw_env, config.ego_agent_id, ego_initial_speed_mps,
+            )
             if evaluation_policy in ('optimal_strategy', 'conservative_os'):
                 # CARLA recreates the actor objects on every reset, so the
                 # AMACollision BasicAgents must be rebuilt per episode.  The
@@ -3253,6 +3295,7 @@ def evaluate(
                 )
             for metric_name, metric_value in actor_episode_metrics[config.ego_agent_id].items():
                 row[f'{config.ego_agent_id}_{metric_name}'] = metric_value
+            row.update(episode_initial_speed)
             episode_rows.append(row)
             paper_rows.append(
                 {
@@ -3336,6 +3379,7 @@ def evaluate(
                     paper_rows[-1][f'{actor_id}_blueprint'] = spec_lookup[
                         actor_id
                     ].blueprint
+            paper_rows[-1].update(episode_initial_speed)
             print(f'episode={episode} row={row}')
             _write_evaluation_state(
                 evaluation_state_path,
@@ -3375,6 +3419,7 @@ def evaluate(
                     'requested_device': str(requested_device),
                     'model_loaded': evaluation_policy == 'mappo',
                     'eval_start_jitter': dict(jitter_config),
+                    'ego_initial_speed_mps': ego_initial_speed_mps,
                     'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
                     'force_eval_center_candidate': bool(force_eval_center_candidate),
                     'target_speed_executor': _target_speed_executor_payload(bootstrap_config),
@@ -3551,6 +3596,7 @@ def evaluate(
             'force_eval_center_candidate': bool(force_eval_center_candidate),
             'target_speed_executor': _target_speed_executor_payload(config),
             'router_temperature': eval_router_temperature,
+            'eval_router_temperature_override': eval_router_temperature_override,
             'router_resample': config.router_resample,
             'trajectory_cluster_count': trajectory_cluster_count,
             'trajectory_cluster_entropy': trajectory_cluster_entropy,
@@ -3859,6 +3905,16 @@ def evaluate(
                 paper_summary[f'{actor_id}_blueprint'] = spec_lookup[
                     actor_id
                 ].blueprint
+        if ego_initial_speed_mps is not None:
+            speed_summary = {
+                'ego_initial_speed_requested_mps': ego_initial_speed_mps,
+                'ego_initial_speed_observed_mps_mean': mean(
+                    _as_float(item['ego_initial_speed_observed_mps']) for item in episode_rows
+                ),
+            }
+            summary.update(speed_summary)
+            paper_summary.update(speed_summary)
+            write_summary_csv(summary_csv, summary)
         write_summary_csv(paper_summary_csv, paper_summary)
         _write_eval_run_config(
             output_root / 'eval_run_config.json',
@@ -3879,6 +3935,7 @@ def evaluate(
                 'requested_device': str(requested_device),
                 'model_loaded': evaluation_policy == 'mappo',
                 'eval_start_jitter': dict(jitter_config),
+                'ego_initial_speed_mps': ego_initial_speed_mps,
                 'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
                 'force_eval_center_candidate': bool(force_eval_center_candidate),
                 'target_speed_executor': _target_speed_executor_payload(config),
@@ -3983,6 +4040,8 @@ def main() -> None:
         args.evaluation_policy,
         args.evaluation_max_episode_steps,
         args.random_strategy_seed,
+        eval_router_temperature_override=args.eval_router_temperature,
+        ego_initial_speed_mps=args.ego_initial_speed_mps,
     )
 
 

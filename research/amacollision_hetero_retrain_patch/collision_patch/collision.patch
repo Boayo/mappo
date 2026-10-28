@@ -1,0 +1,90 @@
+diff --git a/orig/src/macad_gym/carla/multi_env.py b/tree/src/macad_gym/carla/multi_env.py
+index c093aae..2362538 100644
+--- a/orig/src/macad_gym/carla/multi_env.py
++++ b/tree/src/macad_gym/carla/multi_env.py
+@@ -1023,6 +1023,21 @@ class MultiCarlaEnv(*MultiAgentEnvBases):
+                         self._end_coord[actor_id],
+                     )
+                 )
++        # The ego sensor is created before the NPC sensors, so register the
++        # freshly spawned controlled NPC CARLA IDs after all actors exist.
++        if "ego" in self._collisions and hasattr(
++            self._collisions["ego"], "set_controlled_actor_ids"
++        ):
++            controlled_npc_ids = [
++                actor.id
++                for actor_id, actor in self._actors.items()
++                if actor_id != "ego"
++                and str(self._actor_configs[actor_id].get("type", "")).startswith(
++                    "vehicle"
++                )
++                and not bool(self._actor_configs[actor_id].get("auto_control", False))
++            ]
++            self._collisions["ego"].set_controlled_actor_ids(controlled_npc_ids)
+         time.sleep(2)
+ 
+         print("New episode initialized with actors:{}".format(self._actors.keys()))
+@@ -1581,6 +1596,9 @@ class MultiCarlaEnv(*MultiAgentEnvBases):
+         intersection_otherlane = self._lane_invasions[actor_id].offlane
+         intersection_offroad = self._lane_invasions[actor_id].offroad
+         collision_to_ego = self._collisions[actor_id].collision_to_ego
++        collision_to_controlled_npc = getattr(
++            self._collisions[actor_id], "collision_to_controlled_npc", 0
++        )
+ 
+         distance_to_goal = 0.0
+         if planner_enabled:
+@@ -1624,6 +1642,10 @@ class MultiCarlaEnv(*MultiAgentEnvBases):
+             "distance_to_goal": distance_to_goal,
+             # "distance_to_goal_euclidean": distance_to_goal_euclidean,
+             "collision_to_ego": collision_to_ego,
++            "collision_to_controlled_npc": collision_to_controlled_npc,
++            "valid_collision": int(
++                collision_to_ego > 0 or collision_to_controlled_npc > 0
++            ),
+             "time_to_firstcollision": self._time_to_firstcollision,
+             "time_to_goal":self._time_to_goal,
+             "collision_vehicles": collision_vehicles,
+diff --git a/orig/src/macad_gym/core/sensors/derived_sensors.py b/tree/src/macad_gym/core/sensors/derived_sensors.py
+index 95ef717..7a80c86 100644
+--- a/orig/src/macad_gym/core/sensors/derived_sensors.py
++++ b/tree/src/macad_gym/core/sensors/derived_sensors.py
+@@ -92,6 +92,9 @@ class CollisionSensor(object):
+         self._parent = parent_actor
+         self._hud = hud
+         self.collision_to_ego = 0
++        # Populated for the ego sensor after all controlled NPCs are spawned.
++        self.collision_to_controlled_npc = 0
++        self._controlled_actor_ids = set()
+         self.collision_vehicles = 0
+         self.collision_pedestrians = 0
+         self.collision_other = 0
+@@ -107,6 +110,10 @@ class CollisionSensor(object):
+         self.sensor.listen(
+             lambda event: CollisionSensor._on_collision(weak_self, event))
+ 
++    def set_controlled_actor_ids(self, actor_ids):
++        """Register CARLA actor IDs that count as controlled NPCs."""
++        self._controlled_actor_ids = set(int(actor_id) for actor_id in actor_ids)
++
+     def get_collision_history(self):
+         history = collections.defaultdict(int)
+         for frame, intensity in self._history:
+@@ -148,6 +155,9 @@ class CollisionSensor(object):
+         if(_cur.id == self.ego.id):
+             self.collision_to_ego += 1
+ 
++        if _cur.id in self._controlled_actor_ids:
++            self.collision_to_controlled_npc += 1
++
+         collided_type = type(_cur).__name__
+         if collided_type == 'Vehicle' and _cur.id != self.ego.id:
+             self.collision_vehicles += 1
+@@ -165,6 +175,7 @@ class CollisionSensor(object):
+         self.collision_id_set = set()
+         self.collision_type_id_set = set()
+         self.collision_to_ego = 0
++        self.collision_to_controlled_npc = 0
+ 
+     def dynamic_collided(self):
+         return (self.collision_vehicles, self.collision_pedestrians,

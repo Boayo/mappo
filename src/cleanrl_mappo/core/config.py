@@ -52,6 +52,7 @@ SUPPORTED_ROUTE_CONTROL_MODES = (
 SUPPORTED_ROUTER_SELECTION_MODES = (
     "sample_train_argmax_eval",
     "argmax_with_router_logprob",
+    "center_candidate",  # Explicit, opt-in trajectory-value ablation.
 )
 SUPPORTED_ROUTE_FOLLOWER_EXECUTION_MODES = (
     "behavior_residual",

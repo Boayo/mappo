@@ -18,8 +18,10 @@ class HUD(object):
         # font = pygame.font.Font(pygame.font.get_default_font(), 20)
         fonts = [x for x in pygame.font.get_fonts() if 'mono' in x]
         default_font = 'ubuntumono'
-        mono = default_font if default_font in fonts else fonts[0]
-        mono = pygame.font.match_font(mono)
+        mono = default_font if default_font in fonts else (fonts[0] if fonts else None)
+        # Minimal/headless images may have no system monospace fonts.
+        # Font(None, size) uses pygame's bundled default font.
+        mono = pygame.font.match_font(mono) if mono else None
         self._font_mono = pygame.font.Font(mono, 14)
         #  the _notifications and help are not needed for multi_env,
         #   they depends on other classes.

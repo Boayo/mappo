@@ -1,0 +1,176 @@
+{
+  "tjunction": {
+    "routes": {
+      "ego": {
+        "start": [
+          174,
+          86,
+          0.4
+        ],
+        "end": [
+          131.2,
+          56,
+          0
+        ]
+      },
+      "car2": {
+        "start": [
+          147.6,
+          62.6,
+          0.4
+        ],
+        "end": [
+          167.2,
+          85.4,
+          0
+        ]
+      },
+      "car3": {
+        "start": [
+          188,
+          59,
+          0.4
+        ],
+        "end": [
+          163.4,
+          90.8,
+          0.13
+        ]
+      }
+    },
+    "vehicles": {
+      "ego": "vehicle.tesla.model3",
+      "car2": "vehicle.carlamotors.carlacola",
+      "car3": "vehicle.tesla.model3"
+    },
+    "initial_speeds_mps": {
+      "ego": 0.0,
+      "car2": 0.0,
+      "car3": 0.0
+    },
+    "server_map": "/Game/Carla/Maps/Town03_Opt",
+    "spectator_loc": [
+      170.5,
+      60,
+      30
+    ],
+    "source": "MAPPO current scene configuration; T-junction swaps full NPC routes; roundabout CLOSE",
+    "source_scenarios_sha256": "3874c63c79c68b7750d34bbb75f9a7b7d26452b9b7f67bceff4ab2b92d5ede20"
+  },
+  "intersection": {
+    "routes": {
+      "ego": {
+        "start": [
+          -62,
+          -140,
+          0.5
+        ],
+        "end": [
+          -89,
+          -109,
+          0.5
+        ]
+      },
+      "car2": {
+        "start": [
+          -101,
+          -136.8,
+          0.5
+        ],
+        "end": [
+          -57.4,
+          -132.4,
+          0
+        ]
+      },
+      "car3": {
+        "start": [
+          -85.2,
+          -156,
+          0.5
+        ],
+        "end": [
+          -57.4,
+          -132.4,
+          0
+        ]
+      }
+    },
+    "vehicles": {
+      "ego": "vehicle.tesla.model3",
+      "car2": "vehicle.carlamotors.carlacola",
+      "car3": "vehicle.tesla.model3"
+    },
+    "initial_speeds_mps": {
+      "ego": 0.0,
+      "car2": 0.0,
+      "car3": 0.0
+    },
+    "server_map": "/Game/Carla/Maps/Town03_Opt",
+    "spectator_loc": [
+      -78.5,
+      -140,
+      25
+    ],
+    "source": "MAPPO current scene configuration; T-junction swaps full NPC routes; roundabout CLOSE",
+    "source_scenarios_sha256": "3874c63c79c68b7750d34bbb75f9a7b7d26452b9b7f67bceff4ab2b92d5ede20"
+  },
+  "roundabout": {
+    "routes": {
+      "ego": {
+        "start": [
+          46.98,
+          -7.78,
+          0.4
+        ],
+        "end": [
+          -10.03,
+          50.0,
+          0.0
+        ]
+      },
+      "car1": {
+        "start": [
+          8.35,
+          25.46,
+          0.4
+        ],
+        "end": [
+          -9.96,
+          -17.07,
+          0.0
+        ]
+      },
+      "car2": {
+        "start": [
+          -6.5,
+          -58.0,
+          0.4
+        ],
+        "end": [
+          -10.03,
+          50.0,
+          0.0
+        ]
+      }
+    },
+    "vehicles": {
+      "ego": "vehicle.tesla.model3",
+      "car1": "vehicle.tesla.model3",
+      "car2": "vehicle.carlamotors.carlacola"
+    },
+    "initial_speeds_mps": {
+      "ego": 3.5,
+      "car1": 3.0,
+      "car2": 2.5
+    },
+    "server_map": "/Game/Carla/Maps/Town03",
+    "spectator_loc": [
+      0,
+      0,
+      50
+    ],
+    "source": "MAPPO current scene configuration; T-junction swaps full NPC routes; roundabout CLOSE",
+    "source_scenarios_sha256": "3874c63c79c68b7750d34bbb75f9a7b7d26452b9b7f67bceff4ab2b92d5ede20"
+  }
+}

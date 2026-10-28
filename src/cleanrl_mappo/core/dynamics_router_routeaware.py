@@ -81,6 +81,7 @@ def _select_routeaware_candidate_indices(
     fallback_candidate_idx: torch.Tensor,
     sample: bool,
     temperature: float,
+    forced_candidate_idx: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -94,6 +95,17 @@ def _select_routeaware_candidate_indices(
 ]:
     temperature = max(float(temperature), 1e-6)
     num_candidates = route_scores.shape[-1]
+    if forced_candidate_idx is not None:
+        # Do not score-sort or sample in the center ablation. All selected
+        # diagnostics and likelihoods must describe the actually executed item.
+        idx = forced_candidate_idx.to(device=route_scores.device, dtype=torch.long)
+        def gather(values):
+            return values.gather(-1, idx.unsqueeze(-1)).squeeze(-1)
+        probs = F.one_hot(idx, num_classes=num_candidates).to(route_scores.dtype)
+        zeros = torch.zeros_like(gather(route_scores))
+        return (idx, idx, gather(route_scores), gather(risk_route_scores),
+                gather(augmented_route_scores), probs, zeros, zeros,
+                torch.ones_like(zeros))
     best_raw_idx = selection_scores.argmax(dim=-1)
     mask_fill = torch.full_like(route_scores, -1e9)
     fallback_mask = all_blocked | center_fallback
@@ -905,6 +917,11 @@ class RouteAwareDynamicsRouter(DynamicsRouter):
             fallback_candidate_idx=fallback_candidate_idx,
             sample=use_sampling,
             temperature=use_temperature,
+            forced_candidate_idx=(
+                torch.full_like(fallback_candidate_idx, num_candidates // 2)
+                if self.config.router_selection_mode == "center_candidate"
+                else None
+            ),
         )
         selected_goal_progress = torch.gather(
             goal_progress,

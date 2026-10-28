@@ -10,7 +10,7 @@ class Roundabout2NPCContinuous(MultiCarlaEnv):
         self.configs = {
             "scenarios": "ROUND_TOWN3",
             "env": {
-                "server_map": "/Game/Carla/Maps/Town03",
+                "server_map": "/Game/Carla/Maps/Town03_Opt",
                 "render": True,
                 "render_x_res": 800,
                 "render_y_res": 600,

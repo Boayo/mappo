@@ -1343,6 +1343,17 @@ def _debug_compact(value: object, digits: int = 3) -> object:
     return _debug_scalar(value, digits=digits)
 
 
+def _probe_cuda_training() -> None:
+    """Check CUDA kernels and convolution backward on an unlisted GPU arch."""
+    with torch.enable_grad():
+        matrix = torch.randn(16, 16, device='cuda', requires_grad=True)
+        image = torch.randn(1, 3, 8, 8, device='cuda', requires_grad=True)
+        kernel = torch.randn(4, 3, 3, 3, device='cuda', requires_grad=True)
+        loss = (matrix @ matrix).square().mean() + torch.nn.functional.conv2d(image, kernel).square().mean()
+        loss.backward()
+        torch.cuda.synchronize()
+
+
 def _resolve_training_device(config: MAPPOConfig) -> torch.device:
     if not config.cuda:
         return torch.device('cpu')
@@ -1355,15 +1366,23 @@ def _resolve_training_device(config: MAPPOConfig) -> torch.device:
     device_arch = f"sm_{capability[0]}{capability[1]}"
     if compiled_arches and device_arch not in compiled_arches:
         device_name = torch.cuda.get_device_name(0)
+        # Exact arch membership is not required: Ampere kernels/PTX can run
+        # on Ada. Probe actual training operations without changing the RNG.
+        try:
+            with torch.random.fork_rng(devices=[0]):
+                _probe_cuda_training()
+        except RuntimeError as exc:
+            warnings.warn(
+                f'CUDA training probe failed for {device_name} ({device_arch}): {exc}. '
+                'Falling back to CPU. Check the driver and PyTorch CUDA build.',
+                RuntimeWarning,
+            )
+            return torch.device('cpu')
         warnings.warn(
-            (
-                f'CUDA requested, but the current PyTorch build does not support '
-                f'{device_name} ({device_arch}). Falling back to CPU so environment stepping can continue. '
-                'Install a newer PyTorch build to train on this GPU.'
-            ),
+            f'{device_name} ({device_arch}) is not explicitly listed by this PyTorch build, '
+            'but the CUDA forward/backward probe passed; using CUDA.',
             RuntimeWarning,
         )
-        return torch.device('cpu')
 
     return torch.device('cuda')
 
