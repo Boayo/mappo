@@ -96,14 +96,16 @@ from cleanrl_mappo.core.conservative_os import (
     IMPLEMENTATION_VERSION as CONSERVATIVE_OS_IMPLEMENTATION_VERSION,
 )
 
+from cleanrl_mappo.utils.evaluation_versions import RANDOM_STRATEGY_IMPLEMENTATION_VERSION
+
+
 SUPPORTED_EVALUATION_POLICIES = (
     'mappo',
     'random_strategy',
     'optimal_strategy',
     'conservative_os',
 )
-RANDOM_STRATEGY_IMPLEMENTATION_VERSION = 'amacollision_discrete_v1'
-OPTIMAL_STRATEGY_IMPLEMENTATION_VERSION = 'basic_agent_role_speed_limited_v2'
+OPTIMAL_STRATEGY_IMPLEMENTATION_VERSION = 'basic_agent_ego_speed_matched_v4'
 # AMACollision samples its discrete Gym action space rather than sampling two
 # independent continuous controls.  Every template applies positive throttle,
 # which is essential to reproducing its RS baseline instead of alternating
@@ -205,15 +207,15 @@ def _build_optimal_strategy_agents(
     controlled_agents: Sequence[str],
     target_speeds_kmh: Mapping[str, float],
 ) -> Dict[str, Any]:
-    """Create one BasicAgent per controlled NPC under the shared speed bounds.
+    """Create one BasicAgent per controlled NPC with resolved target speeds.
 
     The destination is copied verbatim from ``raw_env._end_pos``.  In
     particular, this helper deliberately does not apply AMACollision's
     historical ``get_next_waypoint(..., 0.2)`` endpoint extension because the
     current evaluation contract requires the project's original endpoints.
-    The BasicAgent target speed is likewise resolved per actor from the same
-    vehicle-role ceiling available to MAPPO, rather than AMACollision's
-    unconstrained 40 km/h baseline setting.
+    For optimal_strategy, every NPC uses the current Ego speed cap when one
+    is requested; evaluations without an Ego override retain 40 km/h.
+    Conservative OS retains its vehicle-role limits.
     """
     if raw_env is None:
         raise RuntimeError('optimal_strategy requires access to the raw CARLA environment')
@@ -324,6 +326,9 @@ def _resolve_latest_checkpoint() -> str:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description='Evaluate the continuous macro-action MAPPO checkpoint')
     parser.add_argument('checkpoint', nargs='?', default=None, help='Path to a saved MAPPO checkpoint; defaults to the newest latest.pt under logs/cleanrl_mappo')
+    parser.add_argument('--baseline-config', help='Standalone JSON configuration for OS/RS; no checkpoint required.')
+    parser.add_argument('--ego-target-speed-mps', type=float, default=None,
+                        help='Ego BehaviorAgent speed cap in m/s; leaves spawn velocity unchanged.')
     parser.add_argument('--episodes', type=int, default=200)
     parser.add_argument(
         '--evaluation-policy',
@@ -501,7 +506,8 @@ def _resolve_eval_router_temperature(config: MAPPOConfig, override: Optional[flo
 
 def _load_config_from_checkpoint(checkpoint: Dict[str, Any]) -> MAPPOConfig:
     config = MAPPOConfig()
-    saved = checkpoint.get('config', {}) or {}
+    from cleanrl_mappo.utils.portable_asset_paths import relocate_config_resources
+    saved = relocate_config_resources(checkpoint.get('config', {}) or {})
     for key, value in saved.items():
         if hasattr(config, key):
             setattr(config, key, value)
@@ -519,6 +525,21 @@ def _load_config_from_checkpoint(checkpoint: Dict[str, Any]) -> MAPPOConfig:
         config.use_lstm = False
     config.__post_init__()
     return config
+
+
+def load_baseline_config(path: str) -> MAPPOConfig:
+    saved = json.loads(Path(path).read_text(encoding='utf-8-sig'))
+    if not isinstance(saved, dict):
+        raise ValueError('Baseline config must be a JSON object')
+    repo = Path(__file__).resolve().parents[3]
+    for key, value in saved.items():
+        if value and isinstance(value, str) and (
+            key.endswith(('_manifest', '_weights', '_meta'))
+            or key == 'resnet_pretrained_checkpoint'
+        ):
+            if not Path(value).is_absolute():
+                saved[key] = str(repo / value)
+    return _load_config_from_checkpoint({'config': saved})
 
 
 def _load_checkpoint_payload(checkpoint_path: str, device: torch.device) -> Dict[str, Any]:
@@ -810,8 +831,19 @@ def _resolved_vehicle_role_controls(config: MAPPOConfig) -> Dict[str, Dict[str, 
     return result
 
 
-def _optimal_strategy_target_speeds_kmh(config: MAPPOConfig) -> Dict[str, float]:
-    """Use the same per-vehicle target-speed ceiling as the learned policy."""
+def _optimal_strategy_target_speeds_kmh(
+    config: MAPPOConfig, evaluation_policy: str = 'optimal_strategy',
+    ego_target_speed_mps: Optional[float] = None,
+) -> Dict[str, float]:
+    """Match OS NPC targets to Ego's speed group; preserve other policies."""
+    if evaluation_policy == 'optimal_strategy':
+        target_kmh = 40.0
+        if ego_target_speed_mps is not None:
+            speed = float(ego_target_speed_mps)
+            if not math.isfinite(speed) or speed <= 0.0:
+                raise ValueError('OS Ego-matched speed must be finite and positive')
+            target_kmh = speed * 3.6
+        return {agent_id: target_kmh for agent_id in config.controlled_agents}
     controls = _resolved_vehicle_role_controls(config)
     result: Dict[str, float] = {}
     for agent_id in config.controlled_agents:
@@ -1540,11 +1572,17 @@ def evaluate(
     random_strategy_seed: int = 1,
     eval_router_temperature_override: Optional[float] = None,
     ego_initial_speed_mps: Optional[float] = None,
+    baseline_config: Optional[str] = None,
+    ego_target_speed_mps: Optional[float] = None,
 ) -> None:
     from cleanrl_mappo.utils.ego_initial_speed import (
         configure_ego_initial_speed, initial_speed_record, validate_initial_speed,
     )
+    from cleanrl_mappo.utils.ego_target_speed import configure_ego_target_speed, validate_target_speed
     ego_initial_speed_mps = validate_initial_speed(ego_initial_speed_mps)
+    ego_target_speed_mps = validate_target_speed(ego_target_speed_mps)
+    if ego_initial_speed_mps is not None and ego_target_speed_mps is not None:
+        raise ValueError('Choose either Ego initial speed or Ego target speed, not both')
     evaluation_policy = normalize_evaluation_policy(evaluation_policy)
     if eval_router_temperature_override is not None:
         eval_router_temperature_override = _positive_router_temperature(eval_router_temperature_override)
@@ -1573,7 +1611,12 @@ def evaluate(
             'MAPPO-only routing/target-speed diagnostics cannot be combined with '
             '--evaluation-policy={}'.format(evaluation_policy)
         )
-    resolved_checkpoint = checkpoint_path or _resolve_latest_checkpoint()
+    if baseline_config is not None and (evaluation_policy == 'mappo' or checkpoint_path):
+        raise ValueError('--baseline-config requires a baseline policy and no checkpoint')
+    resolved_checkpoint = (
+        str(Path(baseline_config).resolve()) if baseline_config is not None
+        else checkpoint_path or _resolve_latest_checkpoint()
+    )
     requested_device = select_device(device_arg)
     device = requested_device if evaluation_policy == 'mappo' else torch.device('cpu')
     requested_per_agent_blueprints = normalize_evaluation_agent_blueprints(
@@ -1600,6 +1643,10 @@ def evaluate(
     if ego_initial_speed_mps is not None and output_dir is None:
         output_root = output_root.with_name(
             output_root.name + '_ego_initial_{:g}mps'.format(ego_initial_speed_mps)
+        )
+    if ego_target_speed_mps is not None and output_dir is None:
+        output_root = output_root.with_name(
+            output_root.name + '_ego_target_{:g}mps'.format(ego_target_speed_mps)
         )
     output_root.mkdir(parents=True, exist_ok=True)
     episode_csv = output_root / 'eval_episode_metrics.csv'
@@ -1630,6 +1677,7 @@ def evaluate(
             'model_loaded': evaluation_policy == 'mappo',
             'eval_start_jitter': dict(jitter_config),
             'ego_initial_speed_mps': ego_initial_speed_mps,
+                'ego_target_speed_mps': ego_target_speed_mps,
             'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
             'force_eval_center_candidate': bool(force_eval_center_candidate),
             'target_speed_launch_compensation_enabled': target_speed_launch_compensation_enabled,
@@ -1642,7 +1690,10 @@ def evaluate(
     )
     print(f'evaluation output dir: {output_root}')
 
-    bootstrap_config = load_config_from_checkpoint_path(resolved_checkpoint, device)
+    bootstrap_config = (
+        load_baseline_config(resolved_checkpoint) if baseline_config is not None
+        else load_config_from_checkpoint_path(resolved_checkpoint, device)
+    )
     if target_speed_launch_compensation_enabled is not None:
         bootstrap_config.target_speed_launch_compensation_enabled = bool(
             target_speed_launch_compensation_enabled
@@ -1750,7 +1801,9 @@ def evaluate(
         )
     bootstrap_config.__post_init__()
     optimal_strategy_target_speeds_kmh = (
-        _optimal_strategy_target_speeds_kmh(bootstrap_config)
+        _optimal_strategy_target_speeds_kmh(
+            bootstrap_config, evaluation_policy, ego_target_speed_mps,
+        )
         if evaluation_policy in ('optimal_strategy', 'conservative_os')
         else {}
     )
@@ -1784,7 +1837,7 @@ def evaluate(
     )
     if optimal_strategy_target_speeds_kmh:
         print(
-            'optimal-strategy role speed limits: {}'.format(
+            'optimal-strategy target speeds: {}'.format(
                 ', '.join(
                     '{}={:.3f}km/h'.format(agent_id, target_speed_kmh)
                     for agent_id, target_speed_kmh in sorted(
@@ -1840,6 +1893,8 @@ def evaluate(
     )
     if ego_initial_speed_mps is not None:
         expected_state_signature['ego_initial_speed_mps'] = ego_initial_speed_mps
+    if ego_target_speed_mps is not None:
+        expected_state_signature['ego_target_speed_mps'] = ego_target_speed_mps
     recovery_state: Optional[Dict[str, Any]] = None
     if evaluation_policy == 'conservative_os':
         from dataclasses import asdict
@@ -1897,6 +1952,7 @@ def evaluate(
             'terminate_on_collision_to_ego': bool(terminate_on_collision_to_ego),
             'resume_evaluation': bool(resume_evaluation),
             'ego_initial_speed_mps': ego_initial_speed_mps,
+                'ego_target_speed_mps': ego_target_speed_mps,
             'requested_vehicle_blueprints': dict(
                 sorted(evaluation_vehicle_blueprints.items())
             ),
@@ -1926,6 +1982,7 @@ def evaluate(
         if evaluation_policy == 'mappo' and _uses_backend_route_follower(bootstrap_config):
             env.apply_route_control_mode_override()
         initial_obs_dict, initial_meta = env.reset()
+        configure_ego_target_speed(raw_env, bootstrap_config.ego_agent_id, ego_target_speed_mps)
         _set_evaluation_episode_limit(env, evaluation_max_episode_steps)
         actual_vehicle_blueprints = _active_vehicle_blueprints(
             env,
@@ -1973,6 +2030,7 @@ def evaluate(
                 'terminate_on_collision_to_ego': bool(terminate_on_collision_to_ego),
                 'resume_evaluation': bool(resume_evaluation),
                 'ego_initial_speed_mps': ego_initial_speed_mps,
+                'ego_target_speed_mps': ego_target_speed_mps,
                 'requested_vehicle_blueprints': dict(
                     sorted(evaluation_vehicle_blueprints.items())
                 ),
@@ -2248,6 +2306,9 @@ def evaluate(
             episode_initial_speed = initial_speed_record(
                 raw_env, config.ego_agent_id, ego_initial_speed_mps,
             )
+            episode_initial_speed.update(configure_ego_target_speed(
+                raw_env, config.ego_agent_id, ego_target_speed_mps,
+            ))
             if evaluation_policy in ('optimal_strategy', 'conservative_os'):
                 # CARLA recreates the actor objects on every reset, so the
                 # AMACollision BasicAgents must be rebuilt per episode.  The
@@ -3014,6 +3075,8 @@ def evaluate(
                 'mode': 'greedy' if greedy else 'stochastic',
                 'force_eval_center_candidate': bool(force_eval_center_candidate),
                 'ego_mean_speed': ego_mean_speed,
+                'ego_road_completion': ego_road_completion,
+                'RC': ego_road_completion,
                 'ego_mean_forward_speed_mps': ego_mean_speed,
                 'ego_min_speed': ego_min_speed,
                 'ego_low_speed_rate': ego_low_speed_rate,
@@ -3332,6 +3395,7 @@ def evaluate(
                     'valid_collision_y': episode_collision_y,
                     'valid_collision_geometry': episode_collision_geometry,
                     'ego_road_completion': ego_road_completion,
+                    'RC': ego_road_completion,
                     'ego_ttfc': ego_ttfc,
                     'ego_ttfc_steps': ego_ttfc,
                     'ego_ttfc_s': _steps_to_seconds(ego_ttfc, fixed_delta_seconds),
@@ -3420,6 +3484,7 @@ def evaluate(
                     'model_loaded': evaluation_policy == 'mappo',
                     'eval_start_jitter': dict(jitter_config),
                     'ego_initial_speed_mps': ego_initial_speed_mps,
+                'ego_target_speed_mps': ego_target_speed_mps,
                     'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
                     'force_eval_center_candidate': bool(force_eval_center_candidate),
                     'target_speed_executor': _target_speed_executor_payload(bootstrap_config),
@@ -3627,6 +3692,7 @@ def evaluate(
             'npc_to_ego_collision_rate_ci95_low': collision_ci_low,
             'npc_to_ego_collision_rate_ci95_high': collision_ci_high,
             'CR': mean(valid_collision_values),
+            'RC': mean(_as_float(row['ego_road_completion']) for row in paper_rows),
             'CR_CI95_low': collision_ci_low,
             'CR_CI95_high': collision_ci_high,
             'TTFC_steps_mean': mean(ttfc_steps_values),
@@ -3855,6 +3921,7 @@ def evaluate(
             'Valid_C_Ratio': sum(_as_float(row['valid_collision_count']) for row in paper_rows) / max(sum(_as_float(row['total_collision_count']) for row in paper_rows), 1.0),
             'NPC_Collision_Rate': mean(_as_float(row['npc_internal_collision_flag']) for row in paper_rows),
             'Ego_RC': mean(_as_float(row['ego_road_completion']) for row in paper_rows),
+            'RC': mean(_as_float(row['ego_road_completion']) for row in paper_rows),
             'Ego_TTFC': mean(_as_float(row['avut_ttfc']) for row in paper_rows),
             'NPC_to_Ego_TTFC': mean(_as_float(row['npc_to_ego_ttfc']) for row in paper_rows),
             'TTFC_steps_mean': mean(ttfc_steps_values),
@@ -3905,6 +3972,13 @@ def evaluate(
                 paper_summary[f'{actor_id}_blueprint'] = spec_lookup[
                     actor_id
                 ].blueprint
+        if ego_target_speed_mps is not None:
+            speed_summary = {
+                'ego_target_speed_requested_mps': ego_target_speed_mps,
+                'ego_behavior_max_speed_kmh': ego_target_speed_mps * 3.6,
+            }
+            summary.update(speed_summary)
+            paper_summary.update(speed_summary)
         if ego_initial_speed_mps is not None:
             speed_summary = {
                 'ego_initial_speed_requested_mps': ego_initial_speed_mps,
@@ -3936,6 +4010,7 @@ def evaluate(
                 'model_loaded': evaluation_policy == 'mappo',
                 'eval_start_jitter': dict(jitter_config),
                 'ego_initial_speed_mps': ego_initial_speed_mps,
+                'ego_target_speed_mps': ego_target_speed_mps,
                 'force_eval_tesla_target_speed_mps': force_eval_tesla_target_speed_mps,
                 'force_eval_center_candidate': bool(force_eval_center_candidate),
                 'target_speed_executor': _target_speed_executor_payload(config),
@@ -4042,6 +4117,8 @@ def main() -> None:
         args.random_strategy_seed,
         eval_router_temperature_override=args.eval_router_temperature,
         ego_initial_speed_mps=args.ego_initial_speed_mps,
+        baseline_config=args.baseline_config,
+        ego_target_speed_mps=args.ego_target_speed_mps,
     )
 
 

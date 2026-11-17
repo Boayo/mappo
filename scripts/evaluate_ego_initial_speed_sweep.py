@@ -1,9 +1,11 @@
-"""Evaluate one existing checkpoint at five Ego SPAWN speeds; no training.
+"""Evaluate one existing checkpoint at five Ego speed caps; no training.
 
 Default: 4/5/6/7/8 m/s, 100 episodes each, stochastic MAPPO/Router (T=0.5),
 200-step horizon, existing +/-5 m, +/-0.4 m, +/-5 degree start jitter.
-All checkpoint model/controller settings, NPC speeds and Ego target speed
-are preserved. Each speed uses the same jitter seed for matched resets.
+Only the Ego BehaviorAgent speed cap is changed after each reset; spawn
+velocity, NPC speeds and all other controller settings are preserved.
+Each speed uses the same jitter seed for matched resets.
+The historical script filename is retained for existing launch commands.
 Edit RIGHT_CLICK_CHECKPOINT or pass a checkpoint path on the command line.
 Use --dry-run to print commands, --resume --output-dir PATH to recover a run.
 """
@@ -43,8 +45,8 @@ def parse_args(argv=None):
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
-    if any(not math.isfinite(s) or s < 0 for s in args.speeds) or len(set(args.speeds)) != len(args.speeds):
-        parser.error("Speeds must be unique finite non-negative values in m/s")
+    if any(not math.isfinite(s) or s <= 0 for s in args.speeds) or len(set(args.speeds)) != len(args.speeds):
+        parser.error("Speed caps must be unique finite positive values in m/s")
     if args.episodes_per_speed < 1 or args.evaluation_max_episode_steps < 1:
         parser.error("Episode count and step horizon must be positive")
     if not math.isfinite(args.eval_router_temperature) or args.eval_router_temperature <= 0:
@@ -60,14 +62,14 @@ def build_commands(args):
     checkpoint = Path(args.checkpoint).expanduser().resolve()
     output = (Path(args.output_dir).expanduser().resolve() if args.output_dir else
               checkpoint.parent.parent / "evaluation" /
-              ("ego_initial_speed_sweep_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f")))
+              ("ego_target_speed_sweep_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f")))
     commands = []
     for index, speed in enumerate(args.speeds):
         # Include index so distinct floating-point speeds cannot collide after formatting.
-        folder = output / ("{:02d}_ego_initial_{:g}mps".format(index, speed))
+        folder = output / ("{:02d}_ego_target_{:g}mps".format(index, speed))
         command = [sys.executable, "-m", "cleanrl_mappo.cli.evaluate_routeaware", str(checkpoint),
                    "--episodes", str(args.episodes_per_speed), "--output-dir", str(folder),
-                   "--ego-initial-speed-mps", str(speed), "--device", args.device,
+                   "--ego-target-speed-mps", str(speed), "--device", args.device,
                    "--evaluation-max-episode-steps", str(args.evaluation_max_episode_steps),
                    "--eval-router-temperature", str(args.eval_router_temperature),
                    "--eval-start-jitter-enabled", "--eval-start-jitter-longitudinal-m", "5.0",
@@ -83,15 +85,15 @@ def build_commands(args):
 
 def protocol_payload(args, checkpoint):
     return {
-        "version": 1, "experiment": "ego_spawn_speed_sweep",
+        "version": 2, "experiment": "ego_target_speed_sweep",
         "checkpoint": str(checkpoint), "speeds_mps": args.speeds,
         "episodes_per_speed": args.episodes_per_speed, "seed": args.seed,
         "evaluation_max_episode_steps": args.evaluation_max_episode_steps,
         "mode": "greedy" if args.greedy else "stochastic",
         "eval_router_temperature": args.eval_router_temperature,
         "start_jitter": {"longitudinal_m": 5., "lateral_m": .4, "yaw_deg": 5.},
-        "ego_target_speed": "unchanged",
-        "initial_speed_semantics": "velocity set at spawn; observed speed recorded after reset warm-up",
+        "ego_initial_speed": "unchanged",
+        "target_speed_semantics": "BehaviorAgent.max_speed = speed_mps * 3.6 after every reset; actual speed may be lower",
     }
 
 
@@ -110,21 +112,36 @@ def write_rows(path, rows):
     temporary.replace(path)
 
 
-def aggregate_results(output, commands, episodes_per_speed):
+def aggregate_results(output, commands, episodes_per_speed, speed_mode="initial"):
+    if speed_mode not in {"initial", "target"}:
+        raise ValueError("Unknown Ego speed mode: {}".format(speed_mode))
+    config_speed_key = "ego_{}_speed_mps".format(speed_mode)
+    row_speed_key = "ego_{}_speed_requested_mps".format(speed_mode)
     merged = {"eval_episode_metrics.csv": [], "paper_metrics.csv": []}
     summaries = {"eval_summary.csv": [], "paper_metrics_summary.csv": []}
     for speed, folder, _ in commands:
         config = json.loads((folder / "eval_run_config.json").read_text(encoding="utf-8"))
         if (config.get("status") != "complete" or config.get("episodes_completed") != episodes_per_speed
-                or config.get("ego_initial_speed_mps") != speed):
+                or config.get(config_speed_key) != speed
+                or (speed_mode == "target" and config.get("ego_initial_speed_mps") is not None)):
             raise RuntimeError("Incomplete or mismatched speed group: {}".format(folder))
         for name, target in merged.items():
             rows = read_rows(folder / name)
             if len(rows) != episodes_per_speed or {int(r['episode']) for r in rows} != set(range(episodes_per_speed)):
                 raise RuntimeError("Missing/duplicate episode IDs: {}".format(folder / name))
             for row in rows:
-                if float(row['ego_initial_speed_requested_mps']) != speed:
+                if float(row[row_speed_key]) != speed:
                     raise RuntimeError("Episode speed does not match group")
+                if speed_mode == "target" and not math.isclose(
+                        float(row['ego_behavior_max_speed_kmh']), speed * 3.6):
+                    raise RuntimeError("Ego controller speed cap does not match group")
+                # Older per-episode paper tables already contain this metric.
+                # Backfill its explicit alias when aggregating those results.
+                if name == 'paper_metrics.csv':
+                    rc = float(row['ego_road_completion'])
+                    if not math.isfinite(rc) or not 0.0 <= rc <= 1.0:
+                        raise ValueError("Invalid Ego road completion in {}".format(folder))
+                    row['RC'] = rc
                 row['episode_within_speed'] = row['episode']
                 row['episode'] = len(target)
                 target.append(row)
@@ -132,7 +149,9 @@ def aggregate_results(output, commands, episodes_per_speed):
             rows = read_rows(folder / name)
             if len(rows) != 1:
                 raise RuntimeError("Expected one summary row: {}".format(folder / name))
-            rows[0]['ego_initial_speed_requested_mps'] = speed
+            rows[0][row_speed_key] = speed
+            if name == 'paper_metrics_summary.csv' and 'Ego_RC' in rows[0]:
+                rows[0]['RC'] = rows[0]['Ego_RC']
             target.extend(rows)
     for name, rows in merged.items():
         write_rows(output / name, rows)
@@ -146,12 +165,14 @@ def aggregate_results(output, commands, episodes_per_speed):
     overall = {
         "episodes": len(paper), "collision_episodes": len(hits),
         "CR": len(hits) / len(paper),
+        "RC": avg('ego_road_completion'),
         "NPC_internal_collision_rate": avg('npc_internal_collision_flag'),
         "NPC_LDE_RMSE_m": avg('npc_lde_mean_m'),
         "RCBR": avg('team_rcbr'), "RCCS": avg('rccs_team_episode'),
         "Attacker_RCCS": avg('rccs_attacker_episode'),
         "TTFC_on_hit_s_mean": avg('ttfc_s', hits),
-        "scope": "fixed checkpoint, five spawn speeds; not independent training seeds",
+        "ego_speed_mode": speed_mode,
+        "scope": "fixed evaluation configuration, {} speeds; not independent training seeds".format(speed_mode),
     }
     (output / 'overall_summary.json').write_text(json.dumps(overall, indent=2), encoding='utf-8')
     return overall
@@ -160,7 +181,7 @@ def aggregate_results(output, commands, episodes_per_speed):
 def main():
     args = parse_args()
     checkpoint, output, commands = build_commands(args)
-    print("Ego SPAWN speeds (m/s):", args.speeds, "; Ego target speed unchanged", flush=True)
+    print("Ego speed caps (m/s):", args.speeds, "; spawn velocity unchanged", flush=True)
     print("Output:", output, flush=True)
     for speed, folder, command in commands:
         print("speed={:g} m/s -> {}".format(speed, folder), flush=True)
@@ -175,7 +196,7 @@ def main():
             raise FileNotFoundError(server)
         os.environ['CARLA_SERVER'] = str(server)
     protocol = protocol_payload(args, checkpoint)
-    protocol_path = output / 'ego_initial_speed_protocol.json'
+    protocol_path = output / 'ego_target_speed_protocol.json'
     if protocol_path.is_file():
         if not args.resume:
             raise FileExistsError("Use a new output directory or --resume")
@@ -186,14 +207,17 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     protocol_path.write_text(json.dumps(protocol, indent=2), encoding='utf-8')
     from evaluate_mappo_routeaware import _run_supervised
-    for _, folder, command in commands:
+    for speed, folder, command in commands:
         completed = folder / 'eval_run_config.json'
         if args.resume and completed.is_file():
             state = json.loads(completed.read_text(encoding='utf-8'))
-            if state.get('status') == 'complete' and state.get('episodes_completed') == args.episodes_per_speed:
+            if (state.get('status') == 'complete'
+                    and state.get('episodes_completed') == args.episodes_per_speed
+                    and state.get('ego_target_speed_mps') == speed
+                    and state.get('ego_initial_speed_mps') is None):
                 continue
         _run_supervised(command, args.max_auto_restarts)
-    print(json.dumps(aggregate_results(output, commands, args.episodes_per_speed), indent=2), flush=True)
+    print(json.dumps(aggregate_results(output, commands, args.episodes_per_speed, speed_mode="target"), indent=2), flush=True)
 
 
 if __name__ == '__main__':

@@ -34,13 +34,11 @@ LOGS_ROOT = _REPO_ROOT / "logs" / "cleanrl_mappo"
 #
 # Supported keys live in cleanrl_mappo/scene_presets.py.
 # When you do pass CLI args explicitly, the original evaluation interface stays unchanged.
-SCRIPT_SCENE_KEY = "intersection2npc"
+SCRIPT_SCENE_KEY = "roundabout2npc"
 # Set this to the exact checkpoint that you want to evaluate.  To compare an
 # earlier checkpoint with latest.pt, only change this value and run this file.
-SCRIPT_CHECKPOINT_PATH: str | None = (
-    "/home/simplexity/zxr/mappo/mappo/logs/cleanrl_mappo/"
-    "intersection2npc_20260814_203825/checkpoints/mappo_step_655360.pt"
-)
+SCRIPT_CHECKPOINT_PATH: str | None = None
+SCRIPT_BASELINE_CONFIG_PATH = _REPO_ROOT / "configs/evaluation/roundabout_os_rs.json"
 SCRIPT_NPC_REWARD_VERSION: str | None = None
 SCRIPT_IMAGE_ENCODER_VARIANT: str | None = None
 SCRIPT_FRAMESTACK: int | None = None
@@ -157,11 +155,10 @@ EVAL_SCRIPT_PROFILES = {
         "eval_start_jitter_yaw_deg": 5.0,
         "eval_start_jitter_seed": 1,
     },
-    # Formal OS/RS comparison.  This intentionally copies paper_report and
-    # restores the 100-step horizon used by Intersection2NPC training and the
-    # completed Ours evaluation.
+    # OS/RS use AMACollision evaluation's five Ego BehaviorAgent speed caps;
+    # spawn velocity is unchanged. 100 episodes per speed, 200-step horizon.
     "os_rs_comparison": {
-        "episodes": 500,
+        "episodes": 100,
         "output_dir": None,
         "device": "cuda",
         "greedy": False,
@@ -171,7 +168,7 @@ EVAL_SCRIPT_PROFILES = {
         "eval_start_jitter_lateral_m": 0.4,
         "eval_start_jitter_yaw_deg": 5.0,
         "eval_start_jitter_seed": 1,
-        "evaluation_max_episode_steps": 100,
+        "evaluation_max_episode_steps": 200,
     },
     # Quick sanity check before a longer evaluation.
     "quick_check": {
@@ -194,6 +191,7 @@ EVAL_SCRIPT_PROFILES = {
 SCRIPT_EVAL_PROFILE_KEY = "os_rs_comparison"
 SCRIPT_EVALUATION_POLICY = "optimal_strategy"
 SCRIPT_RANDOM_STRATEGY_SEED = 1
+SCRIPT_EGO_TARGET_SPEEDS_MPS = (4.0, 5.0, 6.0, 7.0, 8.0)
 # Match the formal training launcher's process-level CARLA safety net.
 # Set to 0 to disable automatic evaluation recovery.
 SCRIPT_MAX_AUTO_RESTARTS = 5
@@ -256,8 +254,8 @@ def _default_script_output_dir(
             / str(evaluation_policy)
         )
         if evaluation_policy == "random_strategy":
-            return policy_root / RANDOM_STRATEGY_IMPLEMENTATION_VERSION
-        return policy_root / OPTIMAL_STRATEGY_IMPLEMENTATION_VERSION
+            return policy_root / RANDOM_STRATEGY_IMPLEMENTATION_VERSION / "ego_target_speed_sweep"
+        return policy_root / OPTIMAL_STRATEGY_IMPLEMENTATION_VERSION / "ego_target_speed_sweep"
     condition_suffix = evaluation_vehicle_condition_slug(
         evaluation_vehicle_blueprints or {}
     )
@@ -320,9 +318,24 @@ def build_script_argv(argv: list[str]) -> list[str]:
 
     scene = resolve_script_scene(SCRIPT_SCENE_KEY)
     evaluation_policy = normalize_evaluation_policy(SCRIPT_EVALUATION_POLICY)
-    checkpoint_path = SCRIPT_CHECKPOINT_PATH or str(resolve_latest_scene_checkpoint(scene))
+    baseline_mode = evaluation_policy in {"optimal_strategy", "random_strategy"}
+    checkpoint_path = (
+        str(SCRIPT_BASELINE_CONFIG_PATH) if baseline_mode
+        else SCRIPT_CHECKPOINT_PATH or str(resolve_latest_scene_checkpoint(scene))
+    )
+    if baseline_mode:
+        saved = json.loads(Path(checkpoint_path).read_text(encoding="utf-8-sig"))
+        if saved.get("env_id") != scene.env_id:
+            raise ValueError("Baseline config scene does not match SCRIPT_SCENE_KEY")
     overrides = resolve_eval_profile(SCRIPT_EVAL_PROFILE_KEY)
     overrides.update(SCRIPT_EVAL_OVERRIDES)
+    if baseline_mode and overrides.get("output_dir") is None:
+        version = (RANDOM_STRATEGY_IMPLEMENTATION_VERSION if evaluation_policy == "random_strategy"
+                   else OPTIMAL_STRATEGY_IMPLEMENTATION_VERSION)
+        overrides["output_dir"] = str(
+            LOGS_ROOT.parent / "baseline_evaluation" / scene.key
+            / evaluation_policy / version / "ego_target_speed_sweep"
+        )
     diagnostic_condition = resolve_script_diagnostic_condition()
     evaluation_blueprints = dict(SCRIPT_EVALUATION_VEHICLE_BLUEPRINTS)
     evaluation_manifest = SCRIPT_EVALUATION_VEHICLE_DYNAMICS_MANIFEST
@@ -357,7 +370,8 @@ def build_script_argv(argv: list[str]) -> list[str]:
                 int(overrides.get("evaluation_max_episode_steps", 100)),
             )
         )
-    cli_args = [argv[0], checkpoint_path]
+    cli_args = ([argv[0], "--baseline-config", checkpoint_path] if baseline_mode
+                else [argv[0], checkpoint_path])
     cli_args.extend(["--evaluation-policy", evaluation_policy])
     cli_args.extend(
         ["--random-strategy-seed", str(int(SCRIPT_RANDOM_STRATEGY_SEED))]
@@ -387,6 +401,9 @@ def build_script_argv(argv: list[str]) -> list[str]:
         if evaluation_blueprints
         else SCRIPT_VEHICLE_DYNAMICS_MANIFEST
     )
+    if baseline_mode and not evaluation_blueprints:
+        # Preserve the standalone config's portable dynamics resource path.
+        effective_vehicle_dynamics_manifest = None
     if effective_vehicle_dynamics_manifest is not None:
         cli_args.extend(
             ["--vehicle-dynamics-manifest", str(effective_vehicle_dynamics_manifest)]
@@ -605,17 +622,42 @@ def apply_script_defaults(argv: list[str] | None = None) -> list[str]:
     return resolved_argv
 
 
+def _run_script_speed_sweep(resolved_argv: List[str]) -> None:
+    # Reuse the formal MAPPO sweep's result validation and aggregation.
+    from evaluate_ego_initial_speed_sweep import aggregate_results
+
+    output = Path(_option_value(resolved_argv, "--output-dir"))
+    episodes = int(_option_value(resolved_argv, "--episodes"))
+    commands = []
+    for index, speed in enumerate(SCRIPT_EGO_TARGET_SPEEDS_MPS):
+        folder = output / "{:02d}_ego_target_{:g}mps".format(index, speed)
+        command = [sys.executable, str(_THIS_FILE)] + list(resolved_argv[1:])
+        command[command.index("--output-dir") + 1] = str(folder)
+        command.extend(["--ego-target-speed-mps", str(speed)])
+        commands.append((speed, folder, command))
+    print("Ego speed caps (m/s):", SCRIPT_EGO_TARGET_SPEEDS_MPS, flush=True)
+    print("Episodes per speed:", episodes, "; spawn velocity unchanged", flush=True)
+    for speed, _, command in commands:
+        print("Evaluating Ego speed cap: {} m/s".format(speed), flush=True)
+        _run_supervised(command, max(0, int(SCRIPT_MAX_AUTO_RESTARTS)))
+    print(json.dumps(aggregate_results(output, commands, episodes, speed_mode="target"), indent=2), flush=True)
+
+
 if __name__ == '__main__':
     original_argv = list(sys.argv)
     resolved_argv = apply_script_defaults()
     if len(original_argv) == 1:
         diagnostic_condition = resolve_script_diagnostic_condition()
         scene = resolve_script_scene(SCRIPT_SCENE_KEY)
-        validate_right_click_checkpoint(resolved_argv[1], scene)
+        if "--baseline-config" not in resolved_argv:
+            validate_right_click_checkpoint(resolved_argv[1], scene)
         print("Right-click eval profile:", SCRIPT_EVAL_PROFILE_KEY)
         print("Right-click evaluation policy:", SCRIPT_EVALUATION_POLICY)
-        print("Evaluation checkpoint:", resolved_argv[1])
-        print("Model/environment configuration source: checkpoint config")
+        if "--baseline-config" in resolved_argv:
+            print("Standalone baseline config:", _option_value(resolved_argv, "--baseline-config"))
+        else:
+            print("Evaluation checkpoint:", resolved_argv[1])
+            print("Model/environment configuration source: checkpoint config")
         print(
             "Right-click eval mode: scene={0} env_id={1} reward_version={2} image_encoder_variant={3} frame_stack={4}".format(
                 scene.label,
@@ -642,7 +684,10 @@ if __name__ == '__main__':
         )
         print("Right-click diagnostic condition:", SCRIPT_DIAGNOSTIC_CONDITION_KEY)
         print("Resolved argv:", " ".join(resolved_argv))
-        supervised_command = [sys.executable, str(_THIS_FILE)] + resolved_argv[1:]
-        _run_supervised(supervised_command, max(0, int(SCRIPT_MAX_AUTO_RESTARTS)))
+        if SCRIPT_EVAL_PROFILE_KEY == "os_rs_comparison":
+            _run_script_speed_sweep(resolved_argv)
+        else:
+            supervised_command = [sys.executable, str(_THIS_FILE)] + resolved_argv[1:]
+            _run_supervised(supervised_command, max(0, int(SCRIPT_MAX_AUTO_RESTARTS)))
     else:
         main()
