@@ -1,5 +1,6 @@
 """CPU contract tests; no CARLA server, network downloads, or formal runs."""
 from dataclasses import asdict
+import csv
 import importlib.util
 import json
 from pathlib import Path
@@ -209,3 +210,32 @@ def test_training_child_accepts_supervisor_resume_flags(tmp_path, monkeypatch):
     config = fake.train.call_args.args[0]
     assert config.resume == 'B/latest.pt'
     assert not config.candidate_generation_enabled
+
+
+@pytest.mark.parametrize('variant', VARIANTS)
+def test_module_summary_includes_p95_tte_and_coverage(tmp_path, variant):
+    from cleanrl_mappo.utils.p95_tte import EpisodeTrackingError, summarize_tte_rows, tracking_error_applicable
+    module = load_script('evaluate_intersection2npc_module_ablation')
+    config = config_from_saved(derive(reference(), variant))
+    applicable = tracking_error_applicable(config)
+    episode = EpisodeTrackingError(config.controlled_agents, enabled=applicable)
+    if applicable:
+        episode.errors['car2'] = [0., 2.]
+        episode.errors['car3'] = [1.]
+    row = {'episode': 0, **episode.fields()}
+    for name, data in [('paper_metrics.csv', row), ('paper_metrics_summary.csv', summarize_tte_rows([row], config.controlled_agents))]:
+        with (tmp_path / name).open('w', newline='') as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(data))
+            writer.writeheader()
+            writer.writerow(data)
+    summary = {'applicable': applicable, **summarize_tte_rows([row], config.controlled_agents)}
+    (tmp_path / 'p95_tte_summary.json').write_text(json.dumps(summary))
+    result = module.summarize(tmp_path, 1, variant)
+    assert result['p95_tte']['applicable'] == applicable
+    assert result['p95_tte']['tte_valid_samples'] == (3 if applicable else 0)
+    assert result['p95_tte']['tte_valid_episodes'] == (1 if applicable else 0)
+    if applicable:
+        assert result['p95_tte']['mean_p95_tte_m'] == pytest.approx(1.9)
+    else:
+        assert result['p95_tte']['mean_p95_tte_m'] is None
+        assert 'reason' in result['p95_tte']

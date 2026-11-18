@@ -174,6 +174,13 @@ def aggregate_results(output, commands, episodes_per_speed, speed_mode="initial"
         "ego_speed_mode": speed_mode,
         "scope": "fixed evaluation configuration, {} speeds; not independent training seeds".format(speed_mode),
     }
+    # Import the standalone metric helper without triggering CARLA/torch package imports.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        '_sweep_p95_tte', ROOT / 'src/cleanrl_mappo/utils/p95_tte.py')
+    tte_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tte_module)
+    overall.update(tte_module.summarize_tte_rows(paper))
     (output / 'overall_summary.json').write_text(json.dumps(overall, indent=2), encoding='utf-8')
     return overall
 

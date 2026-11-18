@@ -138,14 +138,17 @@ def summarize(output, episodes, variant=None):
                           'valid_episodes': len(values)}
     with (output / 'paper_metrics_summary.csv').open(newline='', encoding='utf-8-sig') as stream:
         official = list(csv.DictReader(stream))
-    # A direct-control group has no selected-trajectory reference. If the
-    # optional P95-TTE extension is installed, label its output explicitly.
+    # The standard evaluator computes frame-aligned P95-TTE for every group
+    # with selected trajectories. Missing output indicates an outdated child.
     tte_path = output / 'p95_tte_summary.json'
-    if variant == 'no_candidates' and tte_path.exists():
-        tte = json.loads(tte_path.read_text(encoding='utf-8'))
-        tte.update(applicable=False, reason='no selected candidate trajectory in direct execution')
-        atomic_json(tte_path, tte)
+    tte = json.loads(tte_path.read_text(encoding='utf-8'))
+    applicable = variant != 'no_candidates'
+    if tte.get('applicable') != applicable:
+        raise ValueError(f'{output}: P95-TTE applicability does not match the module variant')
+    if not applicable:
+        tte['reason'] = 'no selected candidate trajectory in direct execution'
     return {'official_paper_summary': official, 'episode_column_statistics': stats,
+            'p95_tte': tte,
             'statistics_note': 'Descriptive column statistics only; paper metric definitions and hit-only TTFC remain in the official summary.'}
 
 

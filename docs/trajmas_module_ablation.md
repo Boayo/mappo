@@ -94,14 +94,14 @@ python scripts/evaluate_intersection2npc_module_ablation.py \
 
 评估输出位于 `evaluation_seed1/{full,no_evaluation,no_candidates,imagenet}/`，保留正式 `eval_episode_metrics.csv`、`paper_metrics.csv`、`paper_metrics_summary.csv` 和原评估恢复文件。每组另存 `module_ablation_summary.json`；根目录保存四组总汇总和协议（checkpoint 路径/哈希、完整训练配置、训练/评估 seed、Git 信息）。均值、总体标准差及有效回合数是现有逐 episode 数值列的描述统计；正式 CR、碰撞率、NPC LDE、RCBR、RCCS、命中 TTFC 等定义和主表值仍以原 `paper_metrics_summary.csv` 为准，未发明新指标或把未命中 TTFC 当零。
 
-中心组及直接组的评分字段没有物理含义，协议通过 `score_diagnostics_applicable=false` 标注。直接执行仅为复用训练日志接口保留无效的张量记录（五槽、一个无效时间槽、NaN 位置），没有生成任何一条预测轨迹；不能将这些占位记录作为实验候选或安全分数。如果工作区另外包含 P95-TTE 扩展，直接组没有所选候选参考，TTE 为 N/A（统一汇总中 `tte_applicable=false`），不能用中心候选或重新生成轨迹补出数值。
+中心组及直接组的评分字段没有物理含义，协议通过 `score_diagnostics_applicable=false` 标注。直接执行仅为复用训练日志接口保留无效的张量记录（五槽、一个无效时间槽、NaN 位置），没有生成任何一条预测轨迹；不能将这些占位记录作为实验候选或安全分数。P95-TTE 已随代码提交：完整组、中心候选组和视觉组都采用实际 execution_routing 及真实 CARLA 帧严格对齐，episode 内合并 NPC 误差取 P95，主表取有效 episode P95 均值。直接组没有所选候选参考，禁用 TTE 采样并报告 N/A（`tte_applicable=false`，空值/零样本），不能用中心候选或重新生成轨迹补出数值。每组及总 `module_ablation_summary.json` 的 `p95_tte` 字段保留完整指标与覆盖统计；逐 episode CSV、正式汇总 CSV 及 `p95_tte_summary.json` 同步输出。详细口径见 `docs/p95_tte_evaluation.md`。
 
 旧 `evaluate_intersection2npc_mappo_trajectory_ablation.py` 仍是两组插桩诊断工具，其旧跟踪口径不用于本次正式四组结果。新统一脚本复用当前正式主评估链路，不导入旧插桩。
 
 ## 验证与限制
 
-本次本地 CPU 契约测试 45 项通过，覆盖：三组 dry-run 配置、完整联合评分识别、禁止额外参数差异、中心固定选择及跳过资产/评分、直接执行不调用候选生成/跟踪、原速度控制与转向缩放、共享/独立视觉骨干投影保留及冻结、模型 state_dict 回载、四组 checkpoint dry-run、预算差异拒绝、恢复子进程参数和串行锁。视觉测试使用确定性小骨干隔离权重来源，以验证所有非主干参数逐张量一致。
+本次本地 CPU 契约测试 50 项通过，覆盖：三组 dry-run 配置、完整联合评分识别、禁止额外参数差异、中心固定选择及跳过资产/评分、直接执行不调用候选生成/跟踪、原速度控制与转向缩放、共享/独立视觉骨干投影保留及冻结、模型 state_dict 回载、四组 checkpoint dry-run、预算差异拒绝、恢复子进程参数、串行锁、P95-TTE 严格对齐以及四组适用性和统一汇总。视觉测试使用确定性小骨干隔离权重来源，以验证所有非主干参数逐张量一致。
 
 本机基础 Python 缺少 gym，较大的 `test_cleanrl_mappo.py` 在收集阶段被依赖阻止；本地也没有缓存的官方 ImageNet ResNet18 权重，未触发下载，因此没有完成真实骨干前向及 CARLA 端到端 smoke。扩展检查历史 shared-PPO 资产测试时，发现原测试仍期待 return_aligned_validation_v1，但原实现已为 v2；另一原测试样例缺少原校验要求的 waypoint_hit_rate_1p0m 等字段，且一次完整运行在 NumPy 相关系数计算中原生终止。本次未修改这些历史校准实现和样例，不宣称全仓库测试通过。正式 checkpoint 不在本地，未验证其实际权重或执行真实 checkpoint 的闭环评估。本次没有启动训练、CARLA 或正式评估，没有生成新的消融实验结果。服务器仍须在原训练环境完成三组短程启动检查，再依次运行正式任务。
 
-已有未提交的 P95-TTE 工作和其他本地研究文件保持原状，不随本次模块消融提交。
+用户随后要求将此前 P95-TTE 实现一并提交，并用于本次消融，已纳入正式评估及统一汇总。其他本地研究文件仍保持原状。

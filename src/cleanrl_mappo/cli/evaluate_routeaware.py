@@ -83,6 +83,11 @@ else:
         shannon_entropy,
     )
     from ..utils.io_utils import resolve_latest_nonempty_checkpoint, select_device
+from cleanrl_mappo.utils.p95_tte import (
+    ALIGNMENT_VERSION as TTE_ALIGNMENT_VERSION, EpisodeTrackingError,
+    capture_selected_references, summarize_tte_rows, tracking_error_applicable,
+)
+
 EGO_LOW_SPEED_THRESHOLD = 5.0
 EVALUATION_MAX_EPISODE_STEPS = 100
 AEB_CONTROL = (-1.0, 0.0)
@@ -1970,6 +1975,8 @@ def evaluate(
         _set_eval_collision_termination(env, terminate_on_collision_to_ego)
         _set_environment_episode_counter(env, completed_episodes)
         raw_env = getattr(env, 'env', None)
+        if raw_env is not None:
+            raw_env._p95_tte_enabled = tracking_error_applicable(bootstrap_config, evaluation_policy)
         configure_ego_initial_speed(raw_env, bootstrap_config.ego_agent_id, ego_initial_speed_mps)
         jitter_setter = getattr(raw_env, 'configure_eval_start_jitter', None)
         if callable(jitter_setter):
@@ -2403,6 +2410,11 @@ def evaluate(
             critic_reset_mask = torch.zeros(1, device=device)
             if visual_feature_cache is not None:
                 visual_feature_cache.clear()
+            tte = EpisodeTrackingError(config.controlled_agents, enabled=tracking_error_applicable(config, evaluation_policy))
+            tte_source_infos = {
+                agent: dict(getattr(raw_env, '_prev_measurement', {}).get(agent, {}) or {})
+                for agent in config.controlled_agents
+            }
             while not done:
                 state_tensor = _stack_agent_tensors(meta['state_dict'], config.controlled_agents, device)
                 routing = None
@@ -2618,7 +2630,16 @@ def evaluate(
                     for index, agent_id in enumerate(config.controlled_agents)
                 }
                 action_dict = {agent_id: controls[0, index].detach().cpu().numpy().astype(np.float32) for index, agent_id in enumerate(config.controlled_agents)}
+                tte_references = (
+                    capture_selected_references(
+                        candidate_batch, execution_routing, config.controlled_agents,
+                        tte_source_infos, state_tensor, active_agents, generator.dt,
+                    ) if tte.enabled else None
+                )
                 obs_dict, reward_dict, terminated_dict, truncated_dict, info_dict, extras = env.step(action_dict)
+                if tte_references is not None:
+                    tte.record(tte_references, info_dict)
+                tte_source_infos = info_dict
                 meta = {
                     'critic_obs': extras.critic_obs,
                     'state_dict': extras.state_dict,
@@ -3361,6 +3382,8 @@ def evaluate(
             for metric_name, metric_value in actor_episode_metrics[config.ego_agent_id].items():
                 row[f'{config.ego_agent_id}_{metric_name}'] = metric_value
             row.update(episode_initial_speed)
+            tte_fields = tte.fields()
+            row.update(tte_fields)
             episode_rows.append(row)
             paper_rows.append(
                 {
@@ -3446,6 +3469,7 @@ def evaluate(
                         actor_id
                     ].blueprint
             paper_rows[-1].update(episode_initial_speed)
+            paper_rows[-1].update(tte_fields)
             print(f'episode={episode} row={row}')
             _write_evaluation_state(
                 evaluation_state_path,
@@ -3893,6 +3917,8 @@ def evaluate(
             f'{config.ego_agent_id}_road_consistency_total_samples',
             f'{config.ego_agent_id}_road_consistency_valid_coverage',
         )
+        tte_summary = summarize_tte_rows(episode_rows, config.controlled_agents)
+        summary.update(tte_summary)
         write_summary_csv(summary_csv, summary)
         paper_summary: Dict[str, Any] = {
             'evaluation_policy': evaluation_policy,
@@ -3991,7 +4017,20 @@ def evaluate(
             summary.update(speed_summary)
             paper_summary.update(speed_summary)
             write_summary_csv(summary_csv, summary)
+        paper_summary.update(tte_summary)
         write_summary_csv(paper_summary_csv, paper_summary)
+        _write_eval_run_config(output_root / 'p95_tte_summary.json', {
+            'alignment_version': TTE_ALIGNMENT_VERSION,
+            'applicable': tracking_error_applicable(config, evaluation_policy),
+            'definition': 'mean of episode P95 over valid controlled-NPC errors; exact world-frame-matched candidate point; metres',
+            'collision_filter': False,
+            **tte_summary,
+        })
+        print('P95-TTE: mean={} m, valid_episodes={}/{}, valid_samples={}, skipped={}'.format(
+            tte_summary['mean_p95_tte_m'] if tte_summary['mean_p95_tte_m'] is not None else 'N/A',
+            tte_summary['tte_valid_episodes'], len(episode_rows),
+            tte_summary['tte_valid_samples'], tte_summary['tte_skipped_samples'],
+        ))
         _write_eval_run_config(
             output_root / 'eval_run_config.json',
             {

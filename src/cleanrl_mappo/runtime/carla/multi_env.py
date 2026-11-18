@@ -3324,6 +3324,8 @@ class MultiCarlaEnv(*MultiAgentEnvBases):
 
         # Process observations
         py_measurements = self._read_observation(actor_id, update_stopline_event=True)
+        if getattr(self, "_p95_tte_enabled", False):
+            py_measurements["tte_action_executed"] = True
         if route_only_control and (
             route_only_goal_reached or self._behavior_agents[actor_id].done()
         ):
@@ -3822,6 +3824,10 @@ class MultiCarlaEnv(*MultiAgentEnvBases):
             "previous_action": self._previous_actions.get(actor_id, None),
             "previous_reward": self._previous_rewards.get(actor_id, None),
         }
+
+        if getattr(self, "_p95_tte_enabled", False):
+            from cleanrl_mappo.utils.p95_tte import stamp_tracking_observation
+            stamp_tracking_observation(self, actor_id, py_measurements)
 
         return py_measurements
 
