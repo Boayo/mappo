@@ -2439,7 +2439,9 @@ def evaluate(
                             if _uses_backend_route_follower(config)
                             else actions
                         )
-                        candidate_batch = generator.generate(
+                        from cleanrl_mappo.core.module_ablation import execution_batch
+                        candidate_batch = execution_batch(
+                            config, generator,
                             state_tensor,
                             effective_actions,
                             planner_refs=planner_refs,

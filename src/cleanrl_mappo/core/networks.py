@@ -50,6 +50,7 @@ class MAPPOPolicyValueNet(nn.Module):
         share_frozen_resnet_backbone: bool = False,
         use_lstm: bool = False,
         lstm_cell_size: int = 64,
+        resnet_backbone_source: str = "offline",
     ) -> None:
         super().__init__()
         self.num_agents = num_agents
@@ -110,7 +111,7 @@ class MAPPOPolicyValueNet(nn.Module):
                 precomputed_resnet_features=self.share_frozen_resnet_backbone,
             )
         )
-        self._load_resnet_pretrained_checkpoint(resnet_pretrained_checkpoint)
+        self._load_resnet_pretrained_checkpoint(resnet_pretrained_checkpoint, resnet_backbone_source)
         self.actor_lstm = (
             nn.LSTM(agent_feature_dim, self.lstm_cell_size, num_layers=1)
             if self.use_lstm
@@ -209,18 +210,27 @@ class MAPPOPolicyValueNet(nn.Module):
                 encoders.append(image_encoder)
         return encoders
 
-    def _load_resnet_pretrained_checkpoint(self, checkpoint_path: Optional[str]) -> None:
+    def _load_resnet_pretrained_checkpoint(self, checkpoint_path: Optional[str], source: str = "offline") -> None:
+        if source not in {"offline", "imagenet"}:
+            raise ValueError(f"Unsupported ResNet backbone source: {source}")
         if not checkpoint_path:
             return
         if self.shared_image_backbone is not None:
             payload = _checkpoint_payload(checkpoint_path)
-            self.shared_image_backbone.load_pretrained_payload(payload)
+            if source == "offline":
+                self.shared_image_backbone.load_pretrained_payload(payload)
             for encoder in (self.actor_encoder, self.critic_encoder):
                 loader = getattr(encoder, "load_projection_payload", None)
                 if callable(loader):
                     loader(payload)
             return
         for image_encoder in self._resnet_image_encoders():
+            if source == "imagenet":
+                from .pretrained_feature_extractor import _projection_state
+                projection = _projection_state(_checkpoint_payload(checkpoint_path))
+                if projection is not None:
+                    image_encoder.proj.load_state_dict(projection)
+                continue
             loader = getattr(image_encoder, "load_pretrained_checkpoint", None)
             if not callable(loader):
                 raise ValueError(

@@ -292,6 +292,8 @@ class MAPPOConfig:
     pretrained_image_feature_dim: int = 256
     freeze_image_backbone: bool = True
     resnet_pretrained_checkpoint: Optional[str] = None
+    resnet_backbone_source: str = "offline"
+    candidate_generation_enabled: bool = True
     resnet_online_mode: str = "frozen"
     resnet_online_warmup_ratio: float = 0.0
     resnet_online_lr_mult: float = 0.04
@@ -423,6 +425,19 @@ class MAPPOConfig:
     carlacola_critic_meta: str = "research/offline_critic_pretrain/exported_carlacola_critic/critic_meta.json"
 
     def __post_init__(self) -> None:
+        if self.resnet_backbone_source not in {'offline', 'imagenet'}:
+            raise ValueError('resnet_backbone_source must be offline or imagenet')
+        if not isinstance(self.candidate_generation_enabled, bool):
+            raise ValueError('candidate_generation_enabled must be boolean')
+        if not self.candidate_generation_enabled:
+            if self.route_control_mode != 'target_speed_route' or self.route_follower_execution_mode != 'route_only':
+                raise ValueError('Direct action execution requires target_speed_route/route_only')
+            if self.lambda_router_follow != 0.0:
+                raise ValueError('Direct execution has no selected-candidate imitation target; lambda_router_follow must be zero')
+        if self.resnet_backbone_source == 'imagenet' and (
+            not self.freeze_image_backbone or self.resnet_online_mode != 'frozen'
+        ):
+            raise ValueError('ImageNet ablation requires the same frozen backbone')
         valid_schedules = {'constant', 'linear', 'cosine', 'hold_then_cosine'}
         self.candidate_horizon = int(self.candidate_horizon)
         if self.candidate_horizon <= 0:

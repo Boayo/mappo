@@ -254,6 +254,11 @@ class RouteAwareDynamicsRouter(DynamicsRouter):
         self.unified_critic = None
         self.shared_ppo_critic = None
         self.shared_ppo_dynamics = None
+        if config.router_selection_mode == "center_candidate" or not config.candidate_generation_enabled:
+            # No trajectory-value asset loading or inference in either ablation.
+            self.route_score_thresholds = None
+            self.refresh_agent_specs(self.agent_specs)
+            return
         if config.offline_critic_mode == "legacy_per_vehicle":
             self.critics = {
                 "tesla": ExportedTorchCritic(
@@ -464,7 +469,7 @@ class RouteAwareDynamicsRouter(DynamicsRouter):
             dtype=torch.float32,
             device=self.device,
         )
-        if self.config.offline_critic_mode == "shared_ppo":
+        if self.config.offline_critic_mode == "shared_ppo" and self.shared_ppo_critic is not None:
             critic_manifest = (
                 self.config.critic_dynamics_manifest
                 or self.config.vehicle_dynamics_manifest
@@ -567,6 +572,9 @@ class RouteAwareDynamicsRouter(DynamicsRouter):
         center_backend_actions: torch.Tensor | None = None,
         candidate_target_speeds: torch.Tensor | None = None,
     ) -> RouteAwareDynamicsBatchResult:
+        if self.config.router_selection_mode == "center_candidate" or not self.config.candidate_generation_enabled:
+            from .module_ablation import unscored_routing
+            return unscored_routing(candidate_obs4, valid_step_mask)
         batch_size, num_agents, num_candidates, horizon, _ = candidate_obs4.shape
         valid_step_mask = valid_step_mask.to(device=self.device, dtype=torch.bool)
         step_scores = torch.zeros(

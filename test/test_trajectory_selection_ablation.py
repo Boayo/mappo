@@ -26,7 +26,7 @@ from cleanrl_mappo.utils.trajectory_ablation import (
 )
 from _trajectory_ablation_instrumentation import Instrumentation, case_seed
 from _trajectory_ablation_report import analyze, start_difference
-import train_intersection2npc_mappo_center_ablation as center_launcher
+import train_intersection2npc_module_ablation as module_launcher
 from evaluate_intersection2npc_mappo_trajectory_ablation import (
     build_condition_command, check_checkpoints, parse_args,
 )
@@ -47,6 +47,10 @@ def pure_config():
 
 def center_payload_config(saved):
     return {**saved, "router_selection_mode": "center_candidate", "run_name": "B"}
+
+
+def joint_config():
+    return json.loads((ROOT / 'configs/trajmas_intersection_formal_saved.json').read_text())
 
 
 def fake_source_assets(tmp_path):
@@ -102,51 +106,35 @@ def test_center_router_uses_middle_template_when_clipping_makes_all_actions_iden
     result = router.evaluate(torch.zeros(1, n, 5, 3, 4), torch.ones(1, n, 5, 3, dtype=torch.bool),
                              candidate_backend_actions=torch.zeros(1, n, 5, 2),
                              center_backend_actions=torch.zeros(1, n, 2), sample=True)
-    assert result.center_deviation.argmin(-1).eq(0).all()  # Deliberate tie.
+    # No evaluation path uses the template center, even when backend actions tie.
+    assert result.center_deviation.argmin(-1).eq(2).all()
     assert result.selected_candidate_idx.eq(2).all()
     assert result.selection_probs[..., 2].eq(1).all()
 
 
 def test_B_inherits_real_source_command_only_selection_and_run_name_change(monkeypatch, tmp_path):
-    from train_intersection2npc_mappo_offline_resnet import _set_option
-    from cleanrl_mappo.cli import train_routeaware
-    args = center_launcher.parse_args(fake_source_assets(tmp_path) + ["--dry-run"])
-    source, b = center_launcher.build_commands(args)
-    a_config = None
-    for command in (source, b):
-        monkeypatch.setattr(sys, "argv", [command[0]] + command[3:])
-        config = train_routeaware.parse_args()
-        if a_config is None:
-            a_config = config
-        else:
-            assert config_differences(asdict(a_config), asdict(config)) == {}
-            assert config.router_selection_mode == "center_candidate"
-            assert config.lambda_router_follow == a_config.lambda_router_follow
-            assert not config.resume
-    _set_option(source, "--router-selection-mode", "center_candidate")
-    _set_option(source, "--run-name", args.run_name)
-    assert sorted(source) == sorted(b)
-    assert "--resume" not in b
+    from cleanrl_mappo.utils.module_ablation import validate_variant
+    args = module_launcher.parse_args(['--variant', 'no_evaluation', '--reference-config',
+                                      str(ROOT / 'configs/trajmas_intersection_formal_saved.json'),
+                                      '--run-name', 'B', '--log-dir', str(tmp_path), '--dry-run'])
+    source, b = module_launcher.resolve(args)
+    validate_variant(source, b, 'no_evaluation')
+    assert b['router_selection_mode'] == 'center_candidate'
+    assert b['lambda_router_follow'] == source['lambda_router_follow']
+    assert b['resume'] is None
 
 
-def test_right_click_inherits_source_current_defaults_without_A_checkpoint(monkeypatch):
-    monkeypatch.setattr(center_launcher.reference_training, "RIGHT_CLICK_TOTAL_TIMESTEPS", 123456)
-    args = center_launcher.parse_args([])
-    assert args.total_timesteps == 123456
-    assert not hasattr(args, "reference_checkpoint")
-    assert args.carla_server == center_launcher.RIGHT_CLICK_CARLA_SERVER
-    assert args.max_auto_restarts == center_launcher.reference_training.RIGHT_CLICK_MAX_AUTO_RESTARTS
-    assert Path(center_launcher.RIGHT_CLICK_REFERENCE_TRAINING_SCRIPT).name == "train_intersection2npc_mappo_critic_only.py"
-    override = center_launcher.parse_args(["--total-timesteps", "321", "--carla-server", "local-server"])
-    assert override.total_timesteps == 321 and override.carla_server == "local-server"
+def test_reference_and_run_identity_are_required():
+    with pytest.raises(SystemExit):
+        module_launcher.parse_args(['--variant', 'no_evaluation'])
 
 
-def test_fused_A_and_mismatched_B_are_rejected():
+def test_joint_A_is_accepted_and_mismatched_B_is_rejected():
     saved = pure_config()
     saved[SCORE_KEYS[0]] = 4
     with pytest.raises(ValueError, match="explicitly zero"):
         validate_pure_config(saved)
-    saved = pure_config()
+    saved = joint_config()
     b = center_payload_config(saved)
     check_checkpoints({"config": saved, "global_step": 100}, {"config": b, "global_step": 100}, "formal")
     b["seed"] += 1
@@ -244,17 +232,19 @@ def test_preflight_formal_commands_share_cases_and_do_not_touch_old_entry(tmp_pa
 
 
 def test_real_launcher_dry_runs_with_saved_checkpoint_without_simulator(tmp_path):
-    saved = pure_config()
+    saved = joint_config()
     a_path, b_path = tmp_path / "A.pt", tmp_path / "B.pt"
     torch.save({"config": saved, "global_step": 100}, a_path)
     torch.save({"config": center_payload_config(saved), "global_step": 100}, b_path)
     result = subprocess.run([sys.executable, str(ROOT / "scripts/train_intersection2npc_mappo_center_ablation.py"),
-                             *fake_source_assets(tmp_path), "--dry-run"],
+                             '--reference-config', str(ROOT / 'configs/trajmas_intersection_formal_saved.json'),
+                             '--run-name', 'B', '--log-dir', str(tmp_path / 'logs'), "--dry-run"],
                             cwd=ROOT, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    assert "no A checkpoint" in result.stdout
-    assert "--router-selection-mode center_candidate" in result.stdout
-    assert "train_intersection2npc_mappo_critic_only.py" in result.stdout
+    protocol = json.loads(result.stdout)
+    assert protocol['fresh_mappo']
+    assert protocol['training_config']['router_selection_mode'] == 'center_candidate'
+    assert protocol['training_config']['router_goal_progress_weight'] == 4.0
     assert not (tmp_path / "logs").exists()
     result = subprocess.run([sys.executable, str(ROOT / "scripts/evaluate_intersection2npc_mappo_trajectory_ablation.py"),
                              "--stage", "formal", "--critic-checkpoint", str(a_path),

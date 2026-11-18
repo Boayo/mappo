@@ -1608,6 +1608,7 @@ def train(config: MAPPOConfig) -> None:
         pretrained_image_feature_dim=config.pretrained_image_feature_dim,
         freeze_image_backbone=config.freeze_image_backbone,
         resnet_pretrained_checkpoint=config.resnet_pretrained_checkpoint,
+        resnet_backbone_source=config.resnet_backbone_source,
         share_frozen_resnet_backbone=config.share_frozen_resnet_backbone,
         popart_enabled=config.popart_enabled,
         popart_beta=config.popart_beta,
@@ -1853,7 +1854,9 @@ def train(config: MAPPOConfig) -> None:
                 if _uses_backend_route_follower(config)
                 else actions
             )
-            candidate_batch = generator.generate(
+            from cleanrl_mappo.core.module_ablation import execution_batch
+            candidate_batch = execution_batch(
+                config, generator,
                 current_state_tensor,
                 effective_actions,
                 planner_refs=current_planner_refs,

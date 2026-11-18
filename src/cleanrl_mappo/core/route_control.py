@@ -356,6 +356,12 @@ def select_routeaware_controls(
     planner_refs: Any = None,
 ) -> RouteControlSelection:
     """Canonical route-aware candidate execution used online and in validation."""
+    if not getattr(config, 'candidate_generation_enabled', True):
+        return RouteControlSelection(
+            env_controls=candidate_batch.direct_controls,
+            selected_candidate_controls=None,
+            selected_backend_actions=center_backend_actions,
+        )
     if _uses_route_only_stage1_residual(config):
         (
             env_controls,

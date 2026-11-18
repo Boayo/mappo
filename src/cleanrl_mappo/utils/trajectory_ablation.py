@@ -15,6 +15,17 @@ SCORE_KEYS = (
 IDENTITY_KEYS = {"run_name", "log_dir", "resume", "router_selection_mode"}
 
 
+def validate_joint_selection_config(saved, *, center=False):
+    """Joint-scoring study; retain all non-selection settings in paired checks."""
+    from .module_ablation import validate_reference
+    reference = dict(saved)
+    if center:
+        if reference.get('router_selection_mode') != 'center_candidate':
+            raise ValueError('Center checkpoint must explicitly select center_candidate')
+        reference['router_selection_mode'] = 'sample_train_argmax_eval'
+    validate_reference(reference)
+
+
 def validate_pure_config(saved, *, center=False):
     expected = {
         "offline_critic_mode": "shared_ppo", "route_candidate_in_loop": True,

@@ -51,14 +51,14 @@ def load_payload(path):
 
 
 def check_checkpoints(a, b, stage):
-    from cleanrl_mappo.utils.trajectory_ablation import validate_pure_config, config_differences
+    from cleanrl_mappo.utils.trajectory_ablation import validate_joint_selection_config, config_differences
     ac = dict(a.get("config", {}) or {})
-    validate_pure_config(ac)
+    validate_joint_selection_config(ac)
     if ac.get("env_id") != "Town03I4C2_measure_continuous-v0":
         raise ValueError("This entry is for the intersection experiment")
     if stage == "formal":
         bc = dict(b.get("config", {}) or {})
-        validate_pure_config(bc, center=True)
+        validate_joint_selection_config(bc, center=True)
         differences = config_differences(ac, bc)
         if differences:
             raise ValueError("A/B settings differ beyond candidate selection: " + str(differences))
